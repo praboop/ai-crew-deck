@@ -814,11 +814,15 @@ def _build_rules_payload(conn: sqlite3.Connection, role: str | None = None) -> d
     latest_updated = ""
     for r in rows:
         d = _row_to_dict(r)
+        default_text = DEFAULT_RULES.get(d["scope"], "").strip()
+        d["is_overridden"] = (d.get("content") or "").strip() != default_text
         scopes[d["scope"]] = d
         if d["version"] >= max_version:
             max_version = d["version"]
             if d["updated_at"] > latest_updated:
                 latest_updated = d["updated_at"]
+
+    has_overrides = any(s.get("is_overridden") for s in scopes.values())
 
     if role in VALID_ROLES:
         shared_text = scopes.get("shared", {}).get("content", "")
@@ -831,11 +835,13 @@ def _build_rules_payload(conn: sqlite3.Connection, role: str | None = None) -> d
             "shared": shared_text,
             "role_rules": role_text,
             "combined": combined,
+            "has_overrides": has_overrides,
         }
 
     return {
         "version": max_version,
         "updated_at": latest_updated,
+        "has_overrides": has_overrides,
         "scopes": scopes,
     }
 

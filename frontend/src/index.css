@@ -1070,6 +1070,22 @@ body {
   color: var(--done);
 }
 
+.rule-custom-pill {
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--waiting);
+  background: var(--waiting-bg);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+
+.rule-custom-note {
+  font-size: 12px;
+  color: var(--waiting);
+}
+
 .rules-agents-row {
   display: flex;
   flex-wrap: wrap;

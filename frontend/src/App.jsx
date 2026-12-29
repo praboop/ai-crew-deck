@@ -1884,20 +1884,30 @@ function RulesModal({
               <span className="proposal-count-badge">{pendingProposals.length}</span>
             )}
           </button>
-          {RULE_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              className={`rules-tab ${activeScope === tab.id ? "active" : ""}`}
-              onClick={() => {
-                setActiveScope(tab.id);
-                setNotice("");
-              }}
-            >
-              {tab.label}
-              {drafts[tab.id] !== (rules?.scopes?.[tab.id]?.content || "") ? " •" : ""}
-            </button>
-          ))}
+          {RULE_TABS.map((tab) => {
+            const scopeOverridden = !!rules?.scopes?.[tab.id]?.is_overridden;
+            const unsaved = drafts[tab.id] !== (rules?.scopes?.[tab.id]?.content || "");
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                className={`rules-tab ${activeScope === tab.id ? "active" : ""}`}
+                onClick={() => {
+                  setActiveScope(tab.id);
+                  setNotice("");
+                }}
+                title={
+                  scopeOverridden
+                    ? `Customized in DB (differs from backend/default_rules/${tab.id}.md)`
+                    : `Matches backend/default_rules/${tab.id}.md`
+                }
+              >
+                {tab.label}
+                {scopeOverridden && <span className="rule-custom-pill">✎ customized</span>}
+                {unsaved ? " •" : ""}
+              </button>
+            );
+          })}
         </div>
 
         {error && <div className="error-banner">{error}</div>}
@@ -2014,14 +2024,34 @@ function RulesModal({
         )}
 
         <div className="rules-footer">
-          <div>{notice && <span className="rules-status">{notice}</span>}</div>
+          <div>
+            {notice ? (
+              <span className="rules-status">{notice}</span>
+            ) : (
+              activeScope !== "proposals" &&
+              (rules?.scopes?.[activeScope]?.is_overridden ? (
+                <span className="rule-custom-note">
+                  ✎ Differs from <code>backend/default_rules/{activeScope}.md</code> (stored in DB only)
+                </span>
+              ) : (
+                <span className="rules-subtitle" style={{ margin: 0 }}>
+                  Matches <code>backend/default_rules/{activeScope}.md</code>
+                </span>
+              ))
+            )}
+          </div>
           <div className="modal-actions" style={{ marginTop: 0 }}>
             {activeScope !== "proposals" && (
               <button
                 type="button"
                 className={`btn ${confirmReset ? "btn-danger" : ""}`}
                 onClick={handleReset}
-                disabled={saving}
+                disabled={saving || !rules?.has_overrides}
+                title={
+                  rules?.has_overrides
+                    ? "Restore all scopes from backend/default_rules/*.md"
+                    : "All scopes already match backend/default_rules/*.md"
+                }
               >
                 {confirmReset ? "Confirm Reset Defaults" : "Reset Defaults"}
               </button>
@@ -2560,6 +2590,9 @@ export default function App() {
           >
             Protocol Rules
             <span className="rules-ver">v{rules?.version || 1}</span>
+            {rules?.has_overrides && (
+              <span title="One or more rule scopes differ from backend/default_rules/*.md"> ✎</span>
+            )}
             {pendingProposalCount > 0 && (
               <span className="proposal-count-badge">{pendingProposalCount}</span>
             )}
