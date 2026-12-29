@@ -1,0 +1,1338 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import db
+import worktrees
+from events import hub
+
+StatusType = Literal[
+    "backlog",
+    "todo",
+    "in_progress",
+    "needs_info",
+    "on_hold",
+    "in_review",
+    "changes_requested",
+    "done",
+    "failed",
+]
+KindType = Literal[
+    "delegate",
+    "status",
+    "question",
+    "answer",
+    "review_request",
+    "review_feedback",
+    "result",
+    "error",
+]
+RoleType = Literal["supervisor", "worker"]
+RuleScopeType = Literal["shared", "supervisor", "worker"]
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    hub.shutting_down = False
+    db.init_db()
+    try:
+        yield
+    finally:
+        hub.begin_shutdown()
+
+
+app = FastAPI(
+    title="AICrewDeck API",
+    version="0.3.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _attach_rules_status(payload: dict[str, Any], agent: str | None) -> dict[str, Any]:
+    version, updated_rules, updated_agent = db.check_and_sync_agent_rules(agent)
+    payload["rules_version"] = version
+    if updated_rules is not None:
+        payload["rules_updated"] = True
+        payload["rules"] = updated_rules
+        if updated_agent is not None:
+            hub.broadcast("agent_updated", {"agent": updated_agent})
+    if agent and db.is_agent_paused(agent):
+        payload["agent_paused"] = True
+    return payload
+
+
+# ---------- Schemas ----------
+
+
+class MilestoneCreate(BaseModel):
+    number: int = Field(..., ge=1)
+    title: str = Field(..., min_length=1)
+
+
+class TaskCreate(BaseModel):
+    milestone_number: int = Field(..., ge=1)
+    milestone_title: str | None = None
+    task_number: str = Field(..., min_length=1)
+    title: str = Field(..., min_length=1)
+    description: str = ""
+    source_agent: str = "supervisor"
+    assigned_agent: str | None = None
+    initial_status: Literal["backlog", "todo"] = "todo"
+    capability_tags: str | list[str] | None = None
+
+
+class ActivityPostRequest(BaseModel):
+    lines: list[str] = Field(..., min_length=1)
+
+
+class CheckpointRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    summary: str = Field(..., min_length=1)
+    files_modified: list[str] | str | None = None
+    diff_stat: str = ""
+    reason: str = ""
+    set_on_hold: bool = False
+
+
+class TaskUpdateRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    title: str | None = None
+    description: str | None = None
+    capability_tags: str | list[str] | None = None
+    assigned_agent: str | None = None
+
+
+class ActivateTaskRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    assigned_agent: str | None = None
+    note: str | None = None
+
+
+class ClaimRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    note: str | None = None
+
+
+class StatusUpdateRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    status: StatusType
+    summary: str | None = None
+
+
+class ReviewSubmitRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    summary: str = Field(..., min_length=1)
+
+
+class RequestChangesRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    feedback: str = Field(..., min_length=1)
+
+
+class ApproveRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    summary: str = Field(..., min_length=1)
+    capability_tags: str | list[str] | None = None
+
+
+class CompleteRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    summary: str = Field(..., min_length=1)
+    capability_tags: str | list[str] | None = None
+
+
+class MessageCreate(BaseModel):
+    from_agent: str = Field(..., min_length=1)
+    to_agent: str = Field(..., min_length=1)
+    kind: KindType = "status"
+    body: str = Field(..., min_length=1)
+    status: StatusType | None = None
+
+
+class AgentRegisterRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    role: RoleType = "worker"
+    model: str | None = None
+    tier: str | None = None
+    capabilities: str | list[str] | None = None
+    notes: str | None = None
+
+
+class AgentProfileUpdateRequest(BaseModel):
+    model: str | None = None
+    tier: str | None = None
+    capabilities: str | list[str] | None = None
+    notes: str | None = None
+    reset_override: bool = False
+
+
+class AgentQuotaUpdateRequest(BaseModel):
+    quota_status: Literal["ok", "low", "exhausted"] = "ok"
+    quota_pct: int | None = Field(None, ge=0, le=100)
+    unavailable_until: str | None = None
+    quota_note: str | None = None
+
+
+class AgentPauseRequest(BaseModel):
+    paused: bool
+    note: str = ""
+
+
+class ResumeTaskRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    assigned_agent: str | None = None
+    note: str | None = None
+
+
+class QuotaExhaustedRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    summary: str = Field(..., min_length=1)
+    reason: str = "quota_exhausted"
+    unavailable_until: str | None = None
+    quota_note: str = ""
+    files_modified: list[str] | str | None = None
+    diff_stat: str = ""
+
+
+class MilestoneWorktreeRequest(BaseModel):
+    repo_root: str | None = None
+    integration_branch: str | None = None
+    worktree_mode: Literal["off", "per_task"] | None = None
+    worktree_copy_files: str | list[str] | None = None
+
+
+class WorktreeActionRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    force: bool = False
+
+
+class RuleUpdateRequest(BaseModel):
+    content: str = Field(..., min_length=1)
+
+
+class RuleProposalCreateRequest(BaseModel):
+    scope: RuleScopeType
+    category: str = "general"
+    proposed_rule: str = Field(..., min_length=1, max_length=500)
+    rationale: str = Field(..., min_length=1, max_length=600)
+    evidence_task_ids: str | list[str] | None = None
+    proposed_by: str = "supervisor"
+
+
+class RuleProposalApproveRequest(BaseModel):
+    edited_rule: str | None = None
+    category: str | None = None
+    decision_note: str = ""
+
+
+class RuleProposalRejectRequest(BaseModel):
+    decision_note: str = ""
+
+
+class SettingsUpdateRequest(BaseModel):
+    max_review_rounds: int | None = Field(None, ge=1, le=50)
+    board_paused: bool | None = None
+
+
+async def _wait_with_disconnect(
+    request: Request,
+    waiter: asyncio.Event,
+    timeout: float,
+) -> None:
+    """Wait on waiter up to timeout, exiting early on server shutdown or client disconnect."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not hub.shutting_down:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return
+        if await request.is_disconnected():
+            return
+        try:
+            await asyncio.wait_for(waiter.wait(), timeout=min(remaining, 1.0))
+            return
+        except asyncio.TimeoutError:
+            continue
+
+
+def _attach_review_meta(payload: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    for key in ("review_rounds", "max_review_rounds", "review_rounds_remaining", "review_limit_warning"):
+        if key in task:
+            payload[key] = task[key]
+    return payload
+
+
+# ---------- Health & Board ----------
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "rules_version": db.get_rules_version()}
+
+
+@app.get("/api/board")
+def get_board():
+    return db.get_board()
+
+
+@app.post("/api/board/reset")
+def reset_board():
+    db.reset_board()
+    hub.clear_all_activity()
+    hub.broadcast("board_reset", {})
+    hub.notify_all()
+    return {"ok": True}
+
+
+# ---------- Handshake Rules & Agents ----------
+
+
+@app.get("/api/rules")
+def get_rules(
+    role: RoleType | None = None,
+    agent: str | None = None,
+):
+    rules = db.get_rules(role=role, agent=agent)
+    if agent:
+        for a in db.list_agents():
+            if a["name"] == agent.strip():
+                hub.broadcast("agent_updated", {"agent": a})
+                break
+    return rules
+
+
+@app.get("/api/rules/proposals")
+def list_rule_proposals(status: Literal["pending", "approved", "rejected"] | None = None):
+    return {"proposals": db.list_rule_proposals(status=status)}
+
+
+@app.post("/api/rules/proposals", status_code=201)
+def create_rule_proposal(payload: RuleProposalCreateRequest):
+    try:
+        proposal = db.create_rule_proposal(
+            scope=payload.scope,
+            category=payload.category,
+            proposed_rule=payload.proposed_rule,
+            rationale=payload.rationale,
+            evidence_task_ids=payload.evidence_task_ids,
+            proposed_by=payload.proposed_by,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("proposal_created", {"proposal": proposal})
+    return _attach_rules_status({"proposal": proposal}, payload.proposed_by)
+
+
+@app.post("/api/rules/proposals/{proposal_id}/approve")
+def approve_rule_proposal(proposal_id: int, payload: RuleProposalApproveRequest):
+    try:
+        proposal, rules, agents = db.approve_rule_proposal(
+            proposal_id,
+            edited_rule=payload.edited_rule,
+            category=payload.category,
+            decision_note=payload.decision_note,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    hub.broadcast("proposal_updated", {"proposal": proposal})
+    hub.broadcast("rules_updated", {"rules": rules, "agents": agents})
+    hub.notify_all()
+    return {"proposal": proposal, "rules": rules, "agents": agents}
+
+
+@app.post("/api/rules/proposals/{proposal_id}/reject")
+def reject_rule_proposal(proposal_id: int, payload: RuleProposalRejectRequest):
+    try:
+        proposal = db.reject_rule_proposal(proposal_id, decision_note=payload.decision_note)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    hub.broadcast("proposal_updated", {"proposal": proposal})
+    return {"proposal": proposal}
+
+
+@app.put("/api/rules/{scope}")
+def update_rule(scope: RuleScopeType, payload: RuleUpdateRequest):
+    rules, agents = db.update_rule(scope, payload.content)
+    hub.broadcast("rules_updated", {"rules": rules, "agents": agents})
+    hub.notify_all()
+    return {"rules": rules, "agents": agents}
+
+
+@app.post("/api/rules/reset")
+def reset_rules():
+    rules, agents = db.reset_rules()
+    hub.broadcast("rules_updated", {"rules": rules, "agents": agents})
+    hub.notify_all()
+    return {"rules": rules, "agents": agents}
+
+
+@app.get("/api/settings")
+def get_settings():
+    return db.get_settings()
+
+
+@app.put("/api/settings")
+def update_settings(payload: SettingsUpdateRequest):
+    try:
+        settings = db.update_settings(
+            max_review_rounds=payload.max_review_rounds,
+            board_paused=payload.board_paused,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("settings_updated", {"settings": settings})
+    if payload.board_paused is not None:
+        hub.notify_all()
+    return settings
+
+
+@app.get("/api/metrics")
+def get_metrics():
+    return db.get_metrics()
+
+
+@app.get("/api/agents")
+def list_agents():
+    return {"agents": db.list_agents(), "rules_version": db.get_rules_version()}
+
+
+@app.post("/api/agents/register")
+def register_agent(payload: AgentRegisterRequest):
+    try:
+        agent, rules = db.register_agent(
+            payload.name,
+            payload.role,
+            model=payload.model,
+            tier=payload.tier,
+            capabilities=payload.capabilities,
+            notes=payload.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("agent_updated", {"agent": agent})
+    return {
+        "agent": agent,
+        "rules_version": rules["version"],
+        "rules": rules,
+    }
+
+
+@app.put("/api/agents/{name}/profile")
+def update_agent_profile(name: str, payload: AgentProfileUpdateRequest):
+    try:
+        agent = db.update_agent_profile(
+            name,
+            model=payload.model,
+            tier=payload.tier,
+            capabilities=payload.capabilities,
+            notes=payload.notes,
+            reset_override=payload.reset_override,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("agent_updated", {"agent": agent})
+    return {"agent": agent}
+
+
+@app.delete("/api/agents/{name}")
+def delete_agent(name: str):
+    if not db.delete_agent(name):
+        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    hub.broadcast("agent_removed", {"name": name})
+    return {"ok": True, "name": name}
+
+
+@app.post("/api/agents/{name}/quota")
+def update_agent_quota(name: str, payload: AgentQuotaUpdateRequest):
+    try:
+        agent = db.update_agent_quota(
+            name,
+            quota_status=payload.quota_status,
+            quota_pct=payload.quota_pct,
+            unavailable_until=payload.unavailable_until,
+            quota_note=payload.quota_note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("agent_updated", {"agent": agent})
+    if payload.quota_status == "ok":
+        hub.notify_all()
+    return {"agent": agent}
+
+
+@app.post("/api/agents/{name}/resume")
+def resume_agent(name: str):
+    try:
+        agent = db.clear_agent_quota(name)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    hub.broadcast("agent_updated", {"agent": agent})
+    hub.notify_all()
+    return {"agent": agent}
+
+
+@app.post("/api/agents/{name}/pause")
+def pause_agent(name: str, payload: AgentPauseRequest):
+    try:
+        agent = db.set_agent_paused(name, payload.paused, payload.note)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    hub.broadcast("agent_updated", {"agent": agent})
+    hub.notify_all()
+    return {"agent": agent}
+
+
+# ---------- SSE Stream ----------
+
+
+@app.get("/api/events")
+async def stream_events(request: Request):
+    queue = hub.subscribe_sse()
+
+    async def event_generator():
+        try:
+            init_payload = json.dumps({"type": "connected", "data": {}})
+            yield f"event: connected\ndata: {init_payload}\n\n"
+            while True:
+                if hub.shutting_down or await request.is_disconnected():
+                    break
+                try:
+                    frame = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    if not frame:
+                        break
+                    yield frame
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            hub.unsubscribe_sse(queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------- Milestones ----------
+
+
+@app.get("/api/milestones")
+def list_milestones():
+    return {"milestones": db.list_milestones()}
+
+
+@app.post("/api/milestones", status_code=201)
+def create_milestone(payload: MilestoneCreate):
+    milestone, created = db.upsert_milestone(payload.number, payload.title)
+    hub.broadcast("milestone_upserted", {"milestone": milestone, "created": created})
+    return milestone
+
+
+@app.patch("/api/milestones/{number}/worktree")
+def update_milestone_worktree(number: int, payload: MilestoneWorktreeRequest):
+    try:
+        milestone = db.update_milestone_worktree(
+            number,
+            repo_root=payload.repo_root,
+            integration_branch=payload.integration_branch,
+            worktree_mode=payload.worktree_mode,
+            worktree_copy_files=payload.worktree_copy_files,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("milestone_upserted", {"milestone": milestone, "created": False})
+    return {"milestone": milestone}
+
+
+# ---------- Managed Git Worktrees ----------
+
+
+def _post_board_alert(task_id: int, to_agent: str, body: str) -> dict[str, Any]:
+    task, msg, status_changed = db.add_message(
+        task_id,
+        from_agent="board",
+        to_agent=to_agent,
+        kind="status",
+        body=body,
+    )
+    hub.broadcast(
+        "message_created",
+        {"task": task, "message": msg, "status_changed": status_changed},
+    )
+    hub.notify_message(to_agent, task_id)
+    return msg
+
+
+def _ensure_task_worktree(task_id: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    task = db.get_task_detail(task_id)
+    if not task:
+        raise LookupError(f"Task {task_id} not found")
+    ms = db.get_milestone(task["milestone_number"])
+    if not ms:
+        raise LookupError(f"Milestone {task['milestone_number']} not found")
+    if ms["worktree_mode"] != "per_task":
+        raise ValueError(
+            f"Milestone M{ms['number']} has worktree_mode='{ms['worktree_mode']}'. Enable 'per_task' first."
+        )
+    res = worktrees.create_worktree(
+        repo_root_str=ms["repo_root"],
+        integration_branch=ms["integration_branch"],
+        milestone_number=ms["number"],
+        task_number=task["task_number"],
+        copy_files=ms["worktree_copy_files"],
+        existing_path=task.get("worktree_path"),
+        existing_branch=task.get("worktree_branch"),
+        existing_base_commit=task.get("base_commit"),
+    )
+    updated_task = db.set_task_worktree(
+        task_id,
+        worktree_path=res["worktree_path"],
+        worktree_branch=res["worktree_branch"],
+        base_commit=res["base_commit"],
+        head_commit=res["head_commit"],
+        worktree_status="active",
+    )
+    hub.broadcast("task_updated", {"task": updated_task, "message": None})
+    return updated_task, res
+
+
+def _merge_and_cleanup_for_approval(task_id: int, actor: str) -> dict[str, Any] | None:
+    task = db.get_task_detail(task_id)
+    if not task:
+        return None
+    if actor.strip() not in (task["source_agent"], "human"):
+        return None
+    ms = db.get_milestone(task["milestone_number"])
+    if not ms or ms["worktree_mode"] != "per_task":
+        return None
+    if not task.get("worktree_path") or not task.get("worktree_branch"):
+        return None
+    if task.get("worktree_status") in ("merged", "removed"):
+        return None
+
+    try:
+        merge_res = worktrees.merge_worktree_ff(
+            repo_root_str=ms["repo_root"],
+            integration_branch=ms["integration_branch"],
+            worktree_path=task["worktree_path"],
+            branch=task["worktree_branch"],
+        )
+    except worktrees.WorktreeError as exc:
+        if exc.conflict:
+            updated = db.set_task_worktree(task_id, worktree_status="conflict")
+            hub.broadcast("task_updated", {"task": updated, "message": None})
+        detail_suffix = f"\nDetail: {exc.detail[:600]}" if exc.detail and exc.detail != str(exc) else ""
+        alert = (
+            f"Automatic worktree merge failed for {task['task_number']} "
+            f"({task['worktree_branch']} -> {ms['integration_branch']}): {exc}{detail_suffix}\n"
+            f"Task remains in_review (NOT marked done). Resolve and retry approve_task."
+        )
+        _post_board_alert(task_id, task["source_agent"], alert)
+        raise HTTPException(
+            status_code=409,
+            detail=alert,
+        ) from exc
+
+    db.set_task_worktree(
+        task_id,
+        head_commit=merge_res["head_commit"],
+        worktree_status="merged",
+    )
+    remove_warning = ""
+    try:
+        worktrees.remove_worktree(
+            repo_root_str=ms["repo_root"],
+            worktree_path=task["worktree_path"],
+            branch=task["worktree_branch"],
+            integration_branch=ms["integration_branch"],
+            force=False,
+        )
+        db.set_task_worktree(task_id, worktree_status="removed")
+        merge_res["removed"] = True
+    except worktrees.WorktreeError as exc:
+        merge_res["removed"] = False
+        remove_warning = str(exc)
+        merge_res["remove_warning"] = remove_warning
+        _post_board_alert(
+            task_id,
+            task["source_agent"],
+            f"Task {task['task_number']} merged cleanly into {ms['integration_branch']}, "
+            f"but automatic worktree cleanup failed: {remove_warning}",
+        )
+    return merge_res
+
+
+@app.get("/api/worktrees")
+def list_managed_worktrees(milestone_number: int | None = Query(None, ge=1)):
+    milestones = (
+        [m for m in db.list_milestones() if m["number"] == milestone_number]
+        if milestone_number is not None
+        else db.list_milestones()
+    )
+    results: list[dict[str, Any]] = []
+    for ms in milestones:
+        if not ms.get("repo_root"):
+            continue
+        try:
+            wts = worktrees.list_worktrees(
+                repo_root_str=ms["repo_root"],
+                integration_branch=ms.get("integration_branch", ""),
+            )
+            results.append(
+                {
+                    "milestone_number": ms["number"],
+                    "repo_root": ms["repo_root"],
+                    "integration_branch": ms["integration_branch"],
+                    "worktree_mode": ms["worktree_mode"],
+                    "managed_root": str(worktrees.managed_worktrees_root(Path(ms["repo_root"]))),
+                    "worktrees": wts,
+                }
+            )
+        except worktrees.WorktreeError as exc:
+            results.append(
+                {
+                    "milestone_number": ms["number"],
+                    "repo_root": ms["repo_root"],
+                    "integration_branch": ms["integration_branch"],
+                    "worktree_mode": ms["worktree_mode"],
+                    "error": str(exc),
+                    "worktrees": [],
+                }
+            )
+    return {"milestones": results}
+
+
+@app.post("/api/tasks/{task_id}/worktree")
+def create_task_worktree(task_id: int, payload: WorktreeActionRequest | None = None):
+    try:
+        task, res = _ensure_task_worktree(task_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, worktrees.WorktreeError) as exc:
+        t = db.get_task_detail(task_id)
+        if t:
+            _post_board_alert(
+                task_id,
+                t["source_agent"],
+                f"worktree_create failed for {t['task_number']}: {exc}",
+            )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _attach_rules_status(
+        {"task": task, "worktree": res},
+        payload.agent if payload else None,
+    )
+
+
+@app.post("/api/tasks/{task_id}/worktree/sync")
+def sync_task_worktree(task_id: int, payload: WorktreeActionRequest):
+    task = db.get_task_detail(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    ms = db.get_milestone(task["milestone_number"])
+    if not ms or not task.get("worktree_path"):
+        raise HTTPException(status_code=409, detail="Task does not have an active managed worktree.")
+    try:
+        res = worktrees.sync_worktree(
+            repo_root_str=ms["repo_root"],
+            integration_branch=ms["integration_branch"],
+            worktree_path=task["worktree_path"],
+        )
+    except worktrees.WorktreeError as exc:
+        if exc.conflict:
+            updated = db.set_task_worktree(task_id, worktree_status="conflict")
+            hub.broadcast("task_updated", {"task": updated, "message": None})
+        raise HTTPException(status_code=409, detail=f"{exc}\n{exc.detail}".strip()) from exc
+    updated = db.set_task_worktree(
+        task_id,
+        base_commit=res["base_commit"],
+        head_commit=res["head_commit"],
+        worktree_status="active",
+    )
+    hub.broadcast("task_updated", {"task": updated, "message": None})
+    return _attach_rules_status({"task": updated, "worktree": res}, payload.agent)
+
+
+@app.post("/api/tasks/{task_id}/worktree/merge")
+def merge_task_worktree(task_id: int, payload: WorktreeActionRequest):
+    task = db.get_task_detail(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if payload.agent.strip() not in (task["source_agent"], "human"):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Only '{task['source_agent']}' or 'human' can merge task worktrees.",
+        )
+    ms = db.get_milestone(task["milestone_number"])
+    if not ms or not task.get("worktree_path") or not task.get("worktree_branch"):
+        raise HTTPException(status_code=409, detail="Task does not have an active managed worktree.")
+    try:
+        res = worktrees.merge_worktree_ff(
+            repo_root_str=ms["repo_root"],
+            integration_branch=ms["integration_branch"],
+            worktree_path=task["worktree_path"],
+            branch=task["worktree_branch"],
+        )
+    except worktrees.WorktreeError as exc:
+        if exc.conflict:
+            updated = db.set_task_worktree(task_id, worktree_status="conflict")
+            hub.broadcast("task_updated", {"task": updated, "message": None})
+        _post_board_alert(
+            task_id,
+            task["source_agent"],
+            f"worktree_merge failed for {task['task_number']}: {exc}",
+        )
+        raise HTTPException(status_code=409, detail=f"{exc}\n{exc.detail}".strip()) from exc
+    updated = db.set_task_worktree(
+        task_id,
+        head_commit=res["head_commit"],
+        worktree_status="merged",
+    )
+    hub.broadcast("task_updated", {"task": updated, "message": None})
+    return _attach_rules_status({"task": updated, "worktree": res}, payload.agent)
+
+
+@app.delete("/api/tasks/{task_id}/worktree")
+def delete_task_worktree(
+    task_id: int,
+    agent: str = Query(..., min_length=1),
+    force: bool = Query(False),
+):
+    task = db.get_task_detail(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if agent.strip() not in (task["source_agent"], "human"):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Only '{task['source_agent']}' or 'human' can remove task worktrees.",
+        )
+    ms = db.get_milestone(task["milestone_number"])
+    if not ms or not task.get("worktree_path"):
+        raise HTTPException(status_code=409, detail="Task does not have a managed worktree.")
+    try:
+        res = worktrees.remove_worktree(
+            repo_root_str=ms["repo_root"],
+            worktree_path=task["worktree_path"],
+            branch=task.get("worktree_branch"),
+            integration_branch=ms.get("integration_branch"),
+            force=force,
+        )
+    except worktrees.WorktreeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    updated = db.set_task_worktree(task_id, worktree_status="removed")
+    hub.broadcast("task_updated", {"task": updated, "message": None})
+    return _attach_rules_status({"task": updated, "worktree": res}, agent)
+
+
+# ---------- Tasks ----------
+
+
+@app.get("/api/tasks")
+def list_tasks(
+    status: StatusType | None = None,
+    assigned_agent: str | None = None,
+    milestone_number: int | None = None,
+    agent: str | None = None,
+):
+    tasks = db.list_tasks(
+        status=status,
+        assigned_agent=assigned_agent,
+        milestone_number=milestone_number,
+    )
+    return _attach_rules_status({"tasks": tasks}, agent or assigned_agent)
+
+
+@app.post("/api/tasks", status_code=201)
+def create_task(payload: TaskCreate):
+    try:
+        milestone, task, msg, created_milestone = db.create_task(
+            milestone_number=payload.milestone_number,
+            milestone_title=payload.milestone_title,
+            task_number=payload.task_number,
+            title=payload.title,
+            description=payload.description,
+            source_agent=payload.source_agent,
+            assigned_agent=payload.assigned_agent,
+            initial_status=payload.initial_status,
+            capability_tags=payload.capability_tags,
+        )
+    except Exception as exc:
+        if "UNIQUE constraint failed" in str(exc):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Task '{payload.task_number}' already exists in milestone {payload.milestone_number}",
+            ) from exc
+        raise
+
+    if created_milestone:
+        hub.broadcast("milestone_upserted", {"milestone": milestone, "created": True})
+    hub.broadcast("task_created", {"task": task, "milestone": milestone, "message": msg})
+    if msg is not None:
+        hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status(
+        {"milestone": milestone, "task": task, "message": msg},
+        payload.source_agent,
+    )
+
+
+@app.patch("/api/tasks/{task_id}")
+def update_task(task_id: int, payload: TaskUpdateRequest):
+    try:
+        task = db.update_task(
+            task_id,
+            agent=payload.agent,
+            title=payload.title,
+            description=payload.description,
+            capability_tags=payload.capability_tags,
+            assigned_agent=payload.assigned_agent,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": None})
+    return _attach_rules_status({"task": task}, payload.agent)
+
+
+@app.post("/api/tasks/{task_id}/activate")
+def activate_task(task_id: int, payload: ActivateTaskRequest):
+    try:
+        task, msg = db.activate_task(
+            task_id,
+            agent=payload.agent,
+            assigned_agent=payload.assigned_agent,
+            note=payload.note,
+        )
+    except db.BoardPausedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except db.AgentPausedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status({"task": task, "message": msg}, payload.agent)
+
+
+@app.post("/api/tasks/{task_id}/activity")
+def post_activity(task_id: int, payload: ActivityPostRequest):
+    added = hub.append_activity(task_id, payload.lines)
+    if added:
+        hub.broadcast("task_activity", {"task_id": task_id, "lines": added})
+    return {"ok": True, "count": len(added)}
+
+
+@app.get("/api/tasks/{task_id}/activity")
+def get_activity(task_id: int):
+    return {"task_id": task_id, "lines": hub.get_activity(task_id)}
+
+
+@app.post("/api/tasks/{task_id}/checkpoint")
+def save_checkpoint(task_id: int, payload: CheckpointRequest):
+    try:
+        task, msg = db.save_checkpoint(
+            task_id,
+            agent=payload.agent,
+            summary=payload.summary,
+            files_modified=payload.files_modified,
+            diff_stat=payload.diff_stat,
+            reason=payload.reason,
+            set_on_hold=payload.set_on_hold,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    if msg is not None:
+        hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status({"task": task, "message": msg}, payload.agent)
+
+
+@app.post("/api/tasks/{task_id}/resume")
+def resume_task(task_id: int, payload: ResumeTaskRequest):
+    try:
+        task, msg, updated_agent = db.resume_task(
+            task_id,
+            agent=payload.agent,
+            assigned_agent=payload.assigned_agent,
+            note=payload.note,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if updated_agent is not None:
+        hub.broadcast("agent_updated", {"agent": updated_agent})
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status({"task": task, "message": msg}, payload.agent)
+
+
+@app.post("/api/tasks/{task_id}/quota-exhausted")
+def report_quota_exhausted(task_id: int, payload: QuotaExhaustedRequest):
+    try:
+        task, msg, agent, available_workers = db.report_quota_exhausted(
+            task_id,
+            agent=payload.agent,
+            summary=payload.summary,
+            reason=payload.reason,
+            unavailable_until=payload.unavailable_until,
+            quota_note=payload.quota_note,
+            files_modified=payload.files_modified,
+            diff_stat=payload.diff_stat,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    hub.broadcast("agent_updated", {"agent": agent})
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    if msg is not None:
+        hub.notify_message(msg["to_agent"], task["id"])
+    return {
+        "task": task,
+        "message": msg,
+        "agent": agent,
+        "available_workers": available_workers,
+        "alert_suppressed": msg is None,
+    }
+
+
+@app.get("/api/tasks/{task_id}")
+def get_task(task_id: int, agent: str | None = None):
+    task = db.get_task_detail(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return _attach_rules_status(task, agent)
+
+
+@app.post("/api/tasks/{task_id}/claim")
+def claim_task(task_id: int, payload: ClaimRequest):
+    prior = db.get_task_detail(task_id)
+    prior_status = prior["status"] if prior else None
+    prior_assigned = prior["assigned_agent"] if prior else None
+    try:
+        task, msg = db.claim_task(task_id, payload.agent, payload.note)
+    except db.BoardPausedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except db.AgentPausedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    ms = db.get_milestone(task["milestone_number"])
+    if ms and ms["worktree_mode"] == "per_task":
+        try:
+            task, _ = _ensure_task_worktree(task_id)
+        except (ValueError, worktrees.WorktreeError) as exc:
+            # Revert status so task isn't stuck in_progress without its isolated worktree.
+            if prior_status:
+                with db.get_conn() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET status = ?, assigned_agent = ?, updated_at = ? WHERE id = ?",
+                        (prior_status, prior_assigned, db.utc_now(), task_id),
+                    )
+                reverted = db.get_task_detail(task_id)
+                if reverted:
+                    hub.broadcast("task_updated", {"task": reverted, "message": None})
+            _post_board_alert(
+                task_id,
+                task["source_agent"],
+                f"Automatic worktree_create failed when '{payload.agent}' claimed {task['task_number']}: {exc}",
+            )
+            raise HTTPException(status_code=409, detail=f"worktree_create failed: {exc}") from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status({"task": task, "message": msg}, payload.agent)
+
+
+@app.post("/api/tasks/{task_id}/review")
+def submit_for_review(task_id: int, payload: ReviewSubmitRequest):
+    try:
+        task, msg = db.submit_for_review(task_id, payload.agent, payload.summary)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status(
+        _attach_review_meta({"task": task, "message": msg}, task),
+        payload.agent,
+    )
+
+
+@app.post("/api/tasks/{task_id}/request-changes")
+def request_changes(task_id: int, payload: RequestChangesRequest):
+    try:
+        task, msg = db.request_changes(task_id, payload.agent, payload.feedback)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except db.ReviewLimitReached as exc:
+        if exc.escalated_now and exc.message is not None:
+            hub.broadcast("task_updated", {"task": exc.task, "message": exc.message})
+            hub.notify_message("human", exc.task["id"])
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status(
+        _attach_review_meta({"task": task, "message": msg}, task),
+        payload.agent,
+    )
+
+
+def _build_approval_response(
+    task: dict[str, Any],
+    msg: dict[str, Any],
+    next_backlog: dict[str, Any] | None,
+    board_paused: bool,
+    agent: str,
+) -> dict[str, Any]:
+    sup_paused = db.is_agent_paused(agent)
+    if board_paused:
+        next_step = (
+            "Task approved. Board is PAUSED — do NOT activate the next backlog task until resumed."
+        )
+    elif sup_paused:
+        next_step = (
+            f"Task approved. Agent '{agent}' is PAUSED — do NOT activate the next backlog task or start new reviews until resumed (or another supervisor takes over)."
+        )
+    elif next_backlog:
+        next_step = (
+            f"Task approved. Immediately call activate_task(task_id={next_backlog['id']}, "
+            f"agent='{agent}') to dispatch {next_backlog['task_number']} "
+            f"({next_backlog['title']}) and resume wait_for_updates."
+        )
+    else:
+        next_step = "Task approved. No backlog tasks remain — report completion to the human."
+    return _attach_rules_status(
+        {
+            "task": task,
+            "message": msg,
+            "board_paused": board_paused,
+            "supervisor_paused": sup_paused,
+            "next_backlog_task": None if (board_paused or sup_paused) else next_backlog,
+            "next_step": next_step,
+        },
+        agent,
+    )
+
+
+@app.post("/api/tasks/{task_id}/approve")
+def approve_task(task_id: int, payload: ApproveRequest):
+    wt_merge = _merge_and_cleanup_for_approval(task_id, payload.agent)
+    try:
+        task, msg, next_backlog, board_paused = db.approve_task(
+            task_id,
+            payload.agent,
+            payload.summary,
+            capability_tags=payload.capability_tags,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)
+    if wt_merge is not None:
+        out["worktree_merge"] = wt_merge
+    return out
+
+
+@app.patch("/api/tasks/{task_id}/status")
+def update_status(task_id: int, payload: StatusUpdateRequest):
+    try:
+        task, msg = db.update_task_status(
+            task_id,
+            agent=payload.agent,
+            status=payload.status,
+            summary=payload.summary,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status({"task": task, "message": msg}, payload.agent)
+
+
+@app.post("/api/tasks/{task_id}/complete")
+def complete_task(task_id: int, payload: CompleteRequest):
+    wt_merge = _merge_and_cleanup_for_approval(task_id, payload.agent)
+    try:
+        task, msg, next_backlog, board_paused = db.approve_task(
+            task_id,
+            payload.agent,
+            payload.summary,
+            capability_tags=payload.capability_tags,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    hub.broadcast("task_updated", {"task": task, "message": msg})
+    hub.notify_message(msg["to_agent"], task["id"])
+    out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)
+    if wt_merge is not None:
+        out["worktree_merge"] = wt_merge
+    return out
+
+
+# ---------- Messages & Long-Poll ----------
+
+
+@app.post("/api/tasks/{task_id}/messages", status_code=201)
+def post_message(task_id: int, payload: MessageCreate):
+    try:
+        task, msg, status_changed = db.add_message(
+            task_id,
+            from_agent=payload.from_agent,
+            to_agent=payload.to_agent,
+            kind=payload.kind,
+            body=payload.body,
+            status_override=payload.status,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except db.ReviewLimitReached as exc:
+        if exc.escalated_now and exc.message is not None:
+            hub.broadcast("task_updated", {"task": exc.task, "message": exc.message})
+            hub.notify_message("human", exc.task["id"])
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    hub.broadcast(
+        "message_created",
+        {"task": task, "message": msg, "status_changed": status_changed},
+    )
+    hub.notify_message(msg["to_agent"], task["id"])
+    return _attach_rules_status(
+        _attach_review_meta({"task": task, "message": msg, "status_changed": status_changed}, task),
+        payload.from_agent,
+    )
+
+
+@app.get("/api/tasks/{task_id}/messages")
+async def get_task_messages(
+    request: Request,
+    task_id: int,
+    since_id: int = Query(0, ge=0),
+    wait: float = Query(0, ge=0, le=120),
+    agent: str | None = Query(None),
+):
+    # Capture waiter BEFORE querying SQLite so we never miss a concurrent write or rules update.
+    waiter = hub.task_waiter(task_id) if wait > 0 else None
+    task, messages = db.get_task_messages(task_id, since_id=since_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    _, outdated, _ = db.peek_rules_update(agent)
+    if not messages and not outdated and waiter is not None:
+        await _wait_with_disconnect(request, waiter, wait)
+        task, messages = db.get_task_messages(task_id, since_id=since_id)
+
+    last_id = messages[-1]["id"] if messages else since_id
+    return _attach_rules_status(
+        {"task": task, "messages": messages, "last_id": last_id},
+        agent,
+    )
+
+
+@app.get("/api/inbox")
+async def get_inbox(
+    request: Request,
+    agent: str = Query(..., min_length=1),
+    since_id: int = Query(0, ge=0),
+    wait: float = Query(0, ge=0, le=120),
+    task_id: int | None = Query(None, ge=1),
+):
+    clean_agent = agent.strip()
+    # Record heartbeat immediately when an agent enters long-poll and push live SSE update.
+    touched = db.touch_agent(clean_agent)
+    if touched is not None:
+        hub.broadcast("agent_updated", {"agent": touched})
+    # Capture waiter BEFORE querying SQLite so zero wakeups are lost between check & sleep.
+    waiter = hub.agent_waiter(clean_agent) if wait > 0 else None
+    messages, last_id = db.get_inbox(clean_agent, since_id=since_id, task_id=task_id)
+    _, outdated, _ = db.peek_rules_update(clean_agent)
+
+    if not messages and not outdated and waiter is not None:
+        await _wait_with_disconnect(request, waiter, wait)
+        messages, last_id = db.get_inbox(clean_agent, since_id=since_id, task_id=task_id)
+
+    return _attach_rules_status(
+        {"agent": clean_agent, "messages": messages, "last_id": last_id},
+        clean_agent,
+    )
+
+
+# ---------- Optional static frontend hosting when built ----------
+
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if FRONTEND_DIST.exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = FRONTEND_DIST / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST / "index.html"))

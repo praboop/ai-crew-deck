@@ -1,0 +1,1628 @@
+"""Persistent CLI runner for an AICrewDeck worker.
+
+Features:
+  - Zero idle LLM turns: holds server-side long-poll (`GET /api/inbox?wait=60`).
+  - Live output streaming: mirrors CLI stdout/stderr to the terminal AND streams
+    batches to `POST /api/tasks/{id}/activity` (in-memory UI ring buffer).
+  - Automatic git checkpointing: snapshots `git status` before each run and, on
+    Ctrl+C / crash / incomplete exit, saves modified files + `git diff --stat`
+    and sets the task `on_hold` so resuming agents & supervisors know exact state.
+  - Graceful Pause/Resume: respects `board_paused` from UI without killing a
+    running task mid-write.
+  - Profile defaults: sends optional `--model`, `--tier`, `--capabilities`,
+    `--notes` on handshake (auto-detects `--model` from `--cmd` if present).
+    Operator edits in the UI override these defaults permanently.
+
+Placeholders supported in `--cmd` (or `AICREWDECK_AGENT_CMD` / `TASKBOARD_AGENT_CMD` env var):
+  - `{prompt}`       inline prompt text
+  - `{prompt_file}`  path to a temporary UTF-8 file containing the prompt (auto-deleted)
+  - `{workspace}`    resolved path to `--workspace`
+  (If neither `{prompt}` nor `{prompt_file}` is present, the prompt is piped via stdin.)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+DEFAULT_API_URL = (os.getenv("AICREWDECK_API_URL") or os.getenv("TASKBOARD_API_URL") or "http://127.0.0.1:8000").rstrip("/")
+DEFAULT_CMD = (os.getenv("AICREWDECK_AGENT_CMD") or os.getenv("TASKBOARD_AGENT_CMD") or "").strip()
+ACTIONABLE_KINDS = {"delegate", "answer", "review_feedback"}
+_MAX_HASH_BYTES = 5 * 1024 * 1024
+_DEFAULT_QUOTA_COOLDOWN_SEC = 300
+_PROBE_BACKOFF_SEC = (300, 300, 900, 1800)  # 5m -> 5m -> 15m -> 30m (then park & wait for Resume Now)
+_PING_PROMPT = (
+    "Health check probe: reply strictly with PONG. "
+    "Do not read files, run shell commands, or call any MCP tools."
+)
+_QUOTA_PATTERNS = [
+    re.compile(r"\bresource_exhausted\b", re.IGNORECASE),
+    re.compile(r"\btoo many requests\b", re.IGNORECASE),
+    re.compile(r"\brate[_ -]?limit(?:ed| exceeded| reached)?\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:ai\s+)?(?:quota|credits?|usage limit|billing limit|token limit|daily limit|weekly limit)\b.{0,45}\b(?:exhaust\w*|exceed\w*|reach\w*|deplet\w*|empty|out|insufficient|zero|none|ran out|used up)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:exhaust\w*|exceed\w*|reach\w*|deplet\w*|insufficient|out of|no more|ran out of)\b.{0,45}\b(?:ai\s+)?(?:quota|credits?|balance|funds|allowance|tokens?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bbilling\b.{0,30}\b(?:disabled|error|exceed\w*|limit|required|unpaid)\b", re.IGNORECASE),
+    re.compile(r"\b(?:http|status|code|error)\s*[:=]?\s*429\b", re.IGNORECASE),
+    re.compile(r"\b429\s+(?:too many|rate|quota|limit)\b", re.IGNORECASE),
+    re.compile(r"\bcredit balance is too low\b", re.IGNORECASE),
+]
+_RETRY_HINT_RE = re.compile(
+    r"(?:retry[- ]after|retry in|resets? in|try again in|available in|wait)\s*[:=]?\s*(?:(\d+)\s*(?:h|hr|hrs|hour|hours))?\s*(?:(\d+)\s*(?:m|min|mins|minute|minutes))?\s*(?:(\d+)\s*(?:s|sec|secs|second|seconds))?",
+    re.IGNORECASE,
+)
+_RETRY_BARE_SEC_RE = re.compile(r"\bretry[- ]after\s*[:=]\s*(\d+)\b", re.IGNORECASE)
+_JSON_RETRY_NUM_RE = re.compile(
+    r'"(?:retry_after|retry_after_seconds|retryAfter|retryAfterSeconds)"\s*:\s*(\d+(?:\.\d+)?)',
+    re.IGNORECASE,
+)
+_JSON_RETRY_ISO_RE = re.compile(
+    r'"(?:retry_at|reset_at|resets_at|retryAt|resetAt|resetsAt)"\s*:\s*"([^"]+)"',
+    re.IGNORECASE,
+)
+_TEXT_RETRY_ISO_RE = re.compile(
+    r"(?:retry[- ]after|retry at|resets? at|available at)\s*[:=]?\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))",
+    re.IGNORECASE,
+)
+_NON_RETRYABLE_RE = re.compile(r'"retryable"\s*:\s*false', re.IGNORECASE)
+
+
+def log(level: str, message: str) -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    stream = sys.stderr if level == "ERROR" else sys.stdout
+    print(f"{ts} [{level}] {message}", file=stream, flush=True)
+
+
+def _extract_model_from_cmd(cmd_template: str) -> str:
+    try:
+        parts = shlex.split(cmd_template, posix=(os.name != "nt"))
+    except ValueError:
+        return ""
+    for i, part in enumerate(parts):
+        if part == "--model" and i + 1 < len(parts):
+            val = parts[i + 1].strip()
+            if val and not val.startswith("{") and not val.startswith("<"):
+                return val
+        if part.startswith("--model="):
+            val = part.split("=", 1)[1].strip()
+            if val and not val.startswith("{") and not val.startswith("<"):
+                return val
+    return ""
+
+
+def _git_repo_info(workspace: Path) -> tuple[str, str] | None:
+    """Return (repo_root, current_branch) if workspace is inside a git repo on a named branch."""
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if top.returncode != 0:
+            return None
+        br = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if br.returncode != 0:
+            return None
+        branch = br.stdout.strip()
+        if not branch or branch == "HEAD":
+            return None
+        return str(Path(top.stdout.strip()).resolve()), branch
+    except Exception:
+        return None
+
+
+def _auto_enable_milestone_worktrees(
+    client: httpx.Client,
+    *,
+    milestone_number: int,
+    workspace: Path,
+    copy_files: str,
+) -> None:
+    """Auto-enable per_task worktrees when a git-backed milestone has not been configured yet."""
+    if milestone_number <= 0:
+        return
+    info = _git_repo_info(workspace)
+    if not info:
+        log("INFO", f"Workspace '{workspace}' is not on a named git branch; skipping worktree auto-enable.")
+        return
+    repo_root, branch = info
+    try:
+        ms_list = client.get("/api/milestones", timeout=10.0).json().get("milestones", [])
+        ms = next((m for m in ms_list if m.get("number") == milestone_number), None)
+        if not ms:
+            return
+        # Only auto-enable if never configured (repo_root empty); respect explicit UI override to 'off'.
+        if ms.get("repo_root"):
+            log(
+                "INFO",
+                f"Milestone M{milestone_number} worktree_mode={ms.get('worktree_mode')} "
+                f"(repo={ms.get('repo_root')}, branch={ms.get('integration_branch')}).",
+            )
+            return
+        resp = client.patch(
+            f"/api/milestones/{milestone_number}/worktree",
+            json={
+                "worktree_mode": "per_task",
+                "repo_root": repo_root,
+                "integration_branch": branch,
+                "worktree_copy_files": copy_files or None,
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        sibling = Path(repo_root).parent / f"{Path(repo_root).name}-worktrees"
+        log(
+            "INFO",
+            f"Auto-enabled per_task worktrees for M{milestone_number} "
+            f"(branch={branch}, sibling={sibling}).",
+        )
+    except Exception as exc:
+        log("WARN", f"Could not auto-enable worktrees for M{milestone_number}: {exc}")
+
+
+def _git_status_map(workspace: Path) -> dict[str, str]:
+    """Return {path: status_code} from `git status --porcelain`, or {} if not a git repo."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(workspace), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return {}
+        out: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            if len(line) >= 4:
+                code = line[:2].strip()
+                path = line[3:].strip().strip('"')
+                if " -> " in path:
+                    path = path.split(" -> ", 1)[1].strip().strip('"')
+                out[path] = code
+        return out
+    except Exception:
+        return {}
+
+
+def _git_diff_stat(workspace: Path) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(workspace), "diff", "--stat"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return ""
+        return res.stdout.strip()[:4000]
+    except Exception:
+        return ""
+
+
+def _sha256_file(path: Path) -> str | None:
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > _MAX_HASH_BYTES:
+            return None
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _git_dirty_hashes(workspace: Path) -> tuple[dict[str, str], dict[str, str | None]]:
+    """Return (status_map, sha256_hashes) for dirty/untracked files in git workspace."""
+    status_map = _git_status_map(workspace)
+    hashes: dict[str, str | None] = {}
+    for rel_path in status_map:
+        hashes[rel_path] = _sha256_file(workspace / rel_path)
+    return status_map, hashes
+
+
+def _diff_changed_files(
+    before_status: dict[str, str],
+    after_status: dict[str, str],
+    before_hashes: dict[str, str | None] | None = None,
+    after_hashes: dict[str, str | None] | None = None,
+) -> list[str]:
+    changed: set[str] = set()
+    for p, code in after_status.items():
+        if before_status.get(p) != code:
+            changed.add(p)
+        elif before_hashes is not None and after_hashes is not None:
+            if before_hashes.get(p) != after_hashes.get(p):
+                changed.add(p)
+    for p in before_status:
+        if p not in after_status:
+            # File was reverted/removed from dirty set during this run.
+            changed.add(p)
+    return sorted(changed)
+
+
+def _parse_retry_until(text: str) -> str | None:
+    """Parse deterministic retry/reset timestamp from JSON fields, ISO timestamps, or duration hints."""
+    now = datetime.now(timezone.utc)
+    max_sec = 7 * 24 * 3600
+
+    for pat in (_JSON_RETRY_ISO_RE, _TEXT_RETRY_ISO_RE):
+        m_iso = pat.search(text)
+        if m_iso:
+            dt = _parse_iso_utc(m_iso.group(1))
+            if dt and dt > now:
+                delta = min((dt - now).total_seconds(), max_sec)
+                return (now + timedelta(seconds=max(15.0, delta))).isoformat()
+
+    m_jnum = _JSON_RETRY_NUM_RE.search(text)
+    if m_jnum:
+        sec = max(15.0, min(float(m_jnum.group(1)), float(max_sec)))
+        return (now + timedelta(seconds=sec)).isoformat()
+
+    m_bare = _RETRY_BARE_SEC_RE.search(text)
+    if m_bare:
+        sec = max(15, min(int(m_bare.group(1)), max_sec))
+        return (now + timedelta(seconds=sec)).isoformat()
+
+    for m in _RETRY_HINT_RE.finditer(text):
+        hrs, mins, secs = m.group(1), m.group(2), m.group(3)
+        if not (hrs or mins or secs):
+            continue
+        total = int(hrs or 0) * 3600 + int(mins or 0) * 60 + int(secs or 0)
+        if total > 0:
+            sec = max(15, min(total, max_sec))
+            return (now + timedelta(seconds=sec)).isoformat()
+    return None
+
+
+def _detect_quota_exhaustion(lines: list[str]) -> tuple[bool, str, str | None, bool]:
+    """Detect quota/credit/429 exhaustion.
+
+    Returns (is_quota, matched_line, unavailable_until_iso_or_none, has_deterministic_retry).
+    When no deterministic retry timestamp is found, returns (True, line, fallback_iso, False).
+    """
+    matched_line = ""
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        for pat in _QUOTA_PATTERNS:
+            if pat.search(stripped):
+                matched_line = stripped[:600]
+                break
+        if matched_line:
+            break
+    if not matched_line:
+        return False, "", None, False
+
+    joined = "\n".join(lines)
+    det_until = _parse_retry_until(joined)
+    if det_until is not None:
+        return True, matched_line, det_until, True
+
+    fallback = (datetime.now(timezone.utc) + timedelta(seconds=_DEFAULT_QUOTA_COOLDOWN_SEC)).isoformat()
+    return True, matched_line, fallback, False
+
+
+def _probe_worker_cli(
+    args: argparse.Namespace,
+    workspace: Path,
+) -> tuple[bool, bool, str | None, bool, str]:
+    """Run a tiny ping -> pong probe without loading task context or burning max_runs_per_task.
+
+    Returns (healthy, interrupted, parsed_until_iso, has_deterministic_until, detail).
+    """
+    needs_file = "{prompt_file}" in args.cmd
+    tmp_path = ""
+    if needs_file:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".md", delete=False
+        ) as tf:
+            tf.write(_PING_PROMPT)
+            tmp_path = tf.name
+
+    proc: subprocess.Popen[str] | None = None
+    lines: list[str] = []
+    try:
+        cmd, use_stdin = _substitute_cmd(
+            args.cmd, prompt=_PING_PROMPT, workspace=workspace, prompt_file=tmp_path
+        )
+        log("INFO", "Sending lightweight quota probe (ping -> pong)...")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workspace),
+            stdin=subprocess.PIPE if use_stdin else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        if use_stdin and proc.stdin is not None:
+            try:
+                proc.stdin.write(_PING_PROMPT)
+                proc.stdin.close()
+            except OSError:
+                pass
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line.rstrip("\r\n"))
+        rc = proc.wait()
+        is_quota, q_line, q_until, has_det = _detect_quota_exhaustion(lines[-60:])
+        if is_quota:
+            return False, False, (q_until if has_det else None), has_det, q_line
+        combined = "\n".join(lines[-20:])
+        if rc == 0 and re.search(r"\bpong\b", combined, re.IGNORECASE):
+            return True, False, None, False, "PONG"
+        tail = lines[-1][:240] if lines else f"probe rc={rc}"
+        return False, False, None, False, tail
+    except KeyboardInterrupt:
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                proc.kill()
+        return False, True, None, False, "interrupted"
+    except Exception as exc:
+        return False, False, None, False, str(exc)[:240]
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _format_checkpoint_block(checkpoint: dict[str, Any] | None) -> str:
+    if not checkpoint:
+        return ""
+    lines = ["## Prior Checkpoint (Resume From Here)"]
+    if checkpoint.get("reason"):
+        lines.append(f"- Reason paused: {checkpoint['reason']}")
+    if checkpoint.get("summary"):
+        lines.append(f"- Summary: {checkpoint['summary']}")
+    files = checkpoint.get("files_modified") or []
+    if files:
+        lines.append(f"- Files modified ({len(files)}): {', '.join(files[:20])}")
+    if checkpoint.get("diff_stat"):
+        lines.append(f"- Diff stat:\n{checkpoint['diff_stat']}")
+    return "\n".join(lines) + "\n\n"
+
+
+def build_prompt(
+    *,
+    agent: str,
+    workspace: Path,
+    task: dict[str, Any],
+    trigger_kind: str,
+    trigger_body: str,
+    rules_text: str,
+) -> str:
+    messages = task.get("messages", [])
+    history_lines = []
+    for m in messages[-12:]:
+        history_lines.append(
+            f"- [#{m['id']} {m['kind']}] {m['from_agent']} -> {m['to_agent']}: {m['body']}"
+        )
+    history_block = "\n".join(history_lines) if history_lines else "(no prior messages)"
+    checkpoint_block = _format_checkpoint_block(task.get("checkpoint"))
+
+    action_hint = {
+        "delegate": (
+            f"1. Call `claim_task(task_id={task['id']}, agent=\"{agent}\")`.\n"
+            f"2. Perform the task in `{workspace}`, run verification checks, and post brief `status` updates.\n"
+            f"3. If anything is ambiguous, save a quick `save_checkpoint` if partial work was done, call `ask_question(task_id={task['id']}, from_agent=\"{agent}\", to_agent=\"{task['source_agent']}\", question=\"...\")`, and stop this turn so the runner wakes you when the answer arrives.\n"
+            f"4. When finished, call `submit_for_review(task_id={task['id']}, agent=\"{agent}\", summary=\"...\")` (do NOT mark `done`) and end this turn—the runner will automatically wait for review feedback or the next task."
+        ),
+        "resume": (
+            f"1. Call `claim_task(task_id={task['id']}, agent=\"{agent}\", note=\"Resuming from saved checkpoint.\")` if status is `on_hold`.\n"
+            f"2. Inspect the prior checkpoint and modified files listed above, continue the remaining work in `{workspace}`, and run verification checks.\n"
+            f"3. Call `submit_for_review(task_id={task['id']}, agent=\"{agent}\", summary=\"...\")` (do NOT mark `done`) and end this turn."
+        ),
+        "answer": (
+            f"1. Continue task {task['id']} in `{workspace}` using the supervisor's answer below (and any checkpoint above).\n"
+            f"2. Finish the work and run verification checks.\n"
+            f"3. Call `submit_for_review(task_id={task['id']}, agent=\"{agent}\", summary=\"...\")` (do NOT mark `done`) and end this turn—the runner will automatically wait for review."
+        ),
+        "review_feedback": (
+            f"1. Call `claim_task(task_id={task['id']}, agent=\"{agent}\", note=\"Addressing review feedback.\")` if status is `changes_requested`.\n"
+            f"2. Address every requested item in `{workspace}` and re-run verification checks.\n"
+            f"3. Call `submit_for_review(task_id={task['id']}, agent=\"{agent}\", summary=\"...\")` with what you updated (do NOT mark `done`) and end this turn—the runner will automatically wait for re-review."
+        ),
+    }.get(trigger_kind, "Continue the task and call `submit_for_review` when complete.")
+
+    wt_block = ""
+    if task.get("worktree_path") and task.get("worktree_branch"):
+        wt_block = (
+            f"## Isolated Worktree\n"
+            f"- Worktree path (cwd): `{task['worktree_path']}`\n"
+            f"- Branch: `{task['worktree_branch']}`\n"
+            f"- Base commit: `{task.get('base_commit') or 'unknown'}`\n"
+            f"- **Important:** Edit strictly inside `{task['worktree_path']}` and commit all changes on `{task['worktree_branch']}` before calling `submit_for_review`.\n\n"
+        )
+
+    return (
+        f"You are worker `{agent}` operating in workspace `{workspace}` via the `ai-crew-deck` MCP tools.\n"
+        f"This invocation is triggered by an outer runner script that handles waiting between turns.\n"
+        f"Handle THIS single event and then exit the turn (do NOT loop on `wait_for_updates`).\n\n"
+        f"## Task\n"
+        f"- Task ID: {task['id']}\n"
+        f"- Milestone: M{task['milestone_number']} ({task.get('milestone_title', '')})\n"
+        f"- Task #: {task['task_number']}\n"
+        f"- Title: {task['title']}\n"
+        f"- Source agent: {task['source_agent']}\n"
+        f"- Current status: {task['status']}\n"
+        f"- Review rounds: {task.get('review_rounds', 0)}/{task.get('max_review_rounds', 5)}\n"
+        f"- Description:\n{task.get('description', '')}\n\n"
+        f"{wt_block}"
+        f"{checkpoint_block}"
+        f"## Trigger ({trigger_kind})\n"
+        f"{trigger_body}\n\n"
+        f"## Recent Conversation\n"
+        f"{history_block}\n\n"
+        f"## What to do now\n"
+        f"{action_hint}\n\n"
+        f"## Live AICrewDeck Protocol Rules\n"
+        f"{rules_text}\n"
+    )
+
+
+def _substitute_cmd(
+    template: str, *, prompt: str, workspace: Path, prompt_file: str
+) -> tuple[list[str], bool]:
+    parts = shlex.split(template, posix=(os.name != "nt"))
+    if os.name == "nt":
+        # Windows shlex.split(posix=False) retains surrounding quotes on tokens.
+        parts = [
+            p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p
+            for p in parts
+        ]
+    uses_prompt_placeholder = "{prompt}" in template or "{prompt_file}" in template
+    cmd = [
+        p.replace("{prompt}", prompt)
+        .replace("{prompt_file}", prompt_file)
+        .replace("{workspace}", str(workspace))
+        for p in parts
+    ]
+    return cmd, not uses_prompt_placeholder
+
+
+class _ActivityStreamer:
+    """Batches stdout/stderr lines and posts them to /api/tasks/{id}/activity without blocking."""
+
+    def __init__(self, api_base: str, task_id: int) -> None:
+        self._url = f"{api_base}/api/tasks/{task_id}/activity"
+        self._lock = threading.Lock()
+        self._pending: list[str] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def push(self, line: str) -> None:
+        with self._lock:
+            self._pending.append(line.rstrip("\r\n"))
+
+    def _flush(self, client: httpx.Client) -> None:
+        with self._lock:
+            if not self._pending:
+                return
+            batch = self._pending[:50]
+            del self._pending[:50]
+        try:
+            client.post(self._url, json={"lines": batch}, timeout=3.0)
+        except Exception:
+            pass
+
+    def _loop(self) -> None:
+        with httpx.Client(trust_env=False) as c:
+            while not self._stop.is_set():
+                self._flush(c)
+                self._stop.wait(0.6)
+            # Drain remaining lines cleanly
+            for _ in range(5):
+                with self._lock:
+                    if not self._pending:
+                        break
+                self._flush(c)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+
+def invoke_worker_cli(
+    args: argparse.Namespace,
+    api_base: str,
+    task_id: int,
+    workspace: Path,
+    prompt: str,
+) -> tuple[int, bool, list[str]]:
+    """Run the configured CLI streaming live output. Returns (returncode, was_interrupted, recent_lines)."""
+    needs_file = "{prompt_file}" in args.cmd
+    tmp_path = ""
+    if needs_file:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".md", delete=False
+        ) as tf:
+            tf.write(prompt)
+            tmp_path = tf.name
+
+    interrupted = False
+    recent_lines: deque[str] = deque(maxlen=60)
+    streamer: _ActivityStreamer | None = None
+    proc: subprocess.Popen[str] | None = None
+    try:
+        cmd, use_stdin = _substitute_cmd(
+            args.cmd, prompt=prompt, workspace=workspace, prompt_file=tmp_path
+        )
+        if args.dry_run:
+            display_cmd = [
+                part.replace(prompt, "<prompt>") if prompt in part else part
+                for part in cmd
+            ]
+            log("INFO", f"[dry-run] cwd={workspace}")
+            log("INFO", f"[dry-run] cmd={display_cmd} | stdin={'<prompt>' if use_stdin else 'none'}")
+            print("--- PROMPT ---\n" + prompt + "\n--- END PROMPT ---", flush=True)
+            return 0, False, []
+
+        exe = cmd[0]
+        if not shutil.which(exe) and not Path(exe).exists():
+            log(
+                "ERROR",
+                f"executable '{exe}' not found on PATH. Install your agent CLI and sign in, or pass the full path in --cmd.",
+            )
+            return 127, False, [f"executable '{exe}' not found on PATH"]
+
+        log("INFO", f"Launching: {exe} (cwd={workspace})")
+        streamer = _ActivityStreamer(api_base, task_id)
+        streamer.start()
+        streamer.push(f"[runner] Launching {exe} for task #{task_id}...")
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workspace),
+            stdin=subprocess.PIPE if use_stdin else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        if use_stdin and proc.stdin is not None:
+            try:
+                proc.stdin.write(prompt)
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            recent_lines.append(line.rstrip("\r\n"))
+            streamer.push(line)
+
+        rc = proc.wait()
+        streamer.push(f"[runner] CLI exited with code {rc}.")
+        level = "INFO" if rc == 0 else "WARN"
+        log(level, f"CLI exited with code {rc}")
+        return rc, False, list(recent_lines)
+    except KeyboardInterrupt:
+        interrupted = True
+        log("WARN", "Interrupted by Ctrl+C while running CLI.")
+        if streamer:
+            streamer.push("[runner] Interrupted by Ctrl+C.")
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                proc.kill()
+        return 130, True, list(recent_lines)
+    except Exception as exc:
+        log("ERROR", f"Failed running CLI: {exc}")
+        if streamer:
+            streamer.push(f"[runner] Error: {exc}")
+        return 1, False, list(recent_lines) + [str(exc)]
+    finally:
+        if streamer:
+            streamer.stop()
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def fetch_inbox_interruptible(
+    client: httpx.Client,
+    *,
+    agent: str,
+    since_id: int,
+    wait_sec: int,
+) -> dict[str, Any]:
+    """Run blocking long-poll on a daemon thread so Ctrl+C exits within ~0.2s on Windows."""
+    done = threading.Event()
+    result: dict[str, Any] = {}
+    error: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            resp = client.get(
+                "/api/inbox",
+                params={"agent": agent, "since_id": since_id, "wait": wait_sec},
+                timeout=wait_sec + 15.0,
+            )
+            resp.raise_for_status()
+            result["data"] = resp.json()
+        except BaseException as exc:
+            error.append(exc)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    while not done.wait(timeout=0.2):
+        pass
+    if error:
+        raise error[0]
+    return result["data"]
+
+
+def fetch_task_detail(client: httpx.Client, task_id: int, agent: str) -> dict[str, Any]:
+    resp = client.get(f"/api/tasks/{task_id}", params={"agent": agent}, timeout=15.0)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def is_board_paused(client: httpx.Client) -> bool:
+    try:
+        resp = client.get("/api/settings", timeout=5.0)
+        resp.raise_for_status()
+        return bool(resp.json().get("board_paused", False))
+    except Exception:
+        return False
+
+
+def _wait_for_pause_wakeup(client: httpx.Client, agent_name: str, wait_sec: int = 60) -> None:
+    """Sleep on server-side long-poll until hub.notify_all() (Resume) or timeout.
+
+    Uses a high sentinel since_id so unrelated inbox messages never cause busy-spinning,
+    while keeping last_seen_at fresh for the UI's live presence dot.
+    """
+    t0 = time.monotonic()
+    try:
+        fetch_inbox_interruptible(
+            client,
+            agent=agent_name,
+            since_id=2_000_000_000,
+            wait_sec=wait_sec,
+        )
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        time.sleep(2.0)
+        return
+    # Guard against immediate return (e.g., if rules_updated is stale on server).
+    if time.monotonic() - t0 < 0.5:
+        time.sleep(2.0)
+
+
+def wait_until_unpaused(client: httpx.Client, agent_name: str = "") -> None:
+    if not is_board_paused(client):
+        return
+    log("INFO", "Board is paused — holding cleanly until resumed in UI...")
+    while is_board_paused(client):
+        if agent_name:
+            _wait_for_pause_wakeup(client, agent_name)
+        else:
+            time.sleep(2.0)
+    log("INFO", "Board resumed! Continuing...")
+
+
+def _get_agent_state(client: httpx.Client, agent_name: str) -> dict[str, Any] | None:
+    try:
+        resp = client.get("/api/agents", timeout=5.0)
+        resp.raise_for_status()
+        for a in resp.json().get("agents", []):
+            if a.get("name") == agent_name:
+                return a
+    except Exception:
+        return None
+    return None
+
+
+def _agent_quota_cleared(client: httpx.Client, agent_name: str) -> bool:
+    a = _get_agent_state(client, agent_name)
+    if not a:
+        return False
+    return a.get("quota_status") == "ok" and not a.get("unavailable_until")
+
+
+def _is_agent_paused(client: httpx.Client, agent_name: str) -> bool:
+    a = _get_agent_state(client, agent_name)
+    return bool(a.get("paused")) if a else False
+
+
+def _wait_while_agent_paused(client: httpx.Client, agent_name: str) -> bool:
+    """Wait via server-side long-poll while this specific agent is paused. Returns True if it waited."""
+    if not _is_agent_paused(client, agent_name):
+        return False
+    log("INFO", f"Agent '{agent_name}' is paused — holding cleanly until resumed in UI...")
+    while _is_agent_paused(client, agent_name):
+        _wait_for_pause_wakeup(client, agent_name)
+    log("INFO", f"Agent '{agent_name}' resumed! Re-checking board status for relevant tasks...")
+    return True
+
+
+def _save_auto_checkpoint(
+    client: httpx.Client,
+    *,
+    task_id: int,
+    agent: str,
+    workspace: Path,
+    before_git: dict[str, str],
+    before_hashes: dict[str, str | None],
+    reason: str,
+    summary: str,
+    set_on_hold: bool,
+) -> list[str]:
+    after_git, after_hashes = _git_dirty_hashes(workspace)
+    changed_files = _diff_changed_files(before_git, after_git, before_hashes, after_hashes)
+    diff_stat = _git_diff_stat(workspace)
+    try:
+        client.post(
+            f"/api/tasks/{task_id}/checkpoint",
+            json={
+                "agent": agent,
+                "summary": summary,
+                "files_modified": changed_files,
+                "diff_stat": diff_stat,
+                "reason": reason,
+                "set_on_hold": set_on_hold,
+            },
+            timeout=10.0,
+        )
+        log(
+            "INFO",
+            f"Saved checkpoint for task #{task_id} (on_hold={set_on_hold}, {len(changed_files)} file(s) changed in run).",
+        )
+    except Exception as exc:
+        log("WARN", f"Could not save checkpoint for task #{task_id}: {exc}")
+    return changed_files
+
+
+def _report_quota_exhausted(
+    client: httpx.Client,
+    *,
+    task_id: int,
+    agent: str,
+    workspace: Path,
+    before_git: dict[str, str],
+    before_hashes: dict[str, str | None],
+    rc: int,
+    quota_note: str,
+    unavailable_until: str | None,
+) -> None:
+    after_git, after_hashes = _git_dirty_hashes(workspace)
+    changed_files = _diff_changed_files(before_git, after_git, before_hashes, after_hashes)
+    diff_stat = _git_diff_stat(workspace)
+    try:
+        resp = client.post(
+            f"/api/tasks/{task_id}/quota-exhausted",
+            json={
+                "agent": agent,
+                "summary": (
+                    f"Worker CLI exited with quota/credit exhaustion (rc={rc}). "
+                    f"Staying alive and waiting to auto-resume after cooldown."
+                ),
+                "reason": f"quota_exhausted (rc={rc})",
+                "unavailable_until": unavailable_until,
+                "quota_note": quota_note,
+                "files_modified": changed_files,
+                "diff_stat": diff_stat,
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        avail = resp.json().get("available_workers", [])
+        avail_names = ", ".join(w.get("name", "?") for w in avail) or "none"
+        log(
+            "WARN",
+            f"Quota exhaustion reported for task #{task_id} "
+            f"(retry at {unavailable_until or 'unknown'}, {len(changed_files)} file(s) changed, backup workers: {avail_names}).",
+        )
+    except Exception as exc:
+        log("WARN", f"Could not report quota exhaustion for task #{task_id}; falling back to checkpoint: {exc}")
+        _save_auto_checkpoint(
+            client,
+            task_id=task_id,
+            agent=agent,
+            workspace=workspace,
+            before_git=before_git,
+            before_hashes=before_hashes,
+            reason=f"quota_exhausted (rc={rc})",
+            summary=quota_note or f"Worker CLI exited with code {rc} (quota exhausted).",
+            set_on_hold=True,
+        )
+
+
+def _resolve_task_workspace(
+    client: httpx.Client,
+    task: dict[str, Any],
+    agent: str,
+    default_workspace: Path,
+    *,
+    no_worktrees: bool = False,
+    copy_files: str = "",
+) -> tuple[Path | None, dict[str, Any]]:
+    """Return (effective_workspace, task). Auto-enables & creates per-task worktree when unconfigured."""
+    wt_path = task.get("worktree_path")
+    if wt_path and task.get("worktree_status") in ("active", "conflict"):
+        p = Path(wt_path)
+        if p.exists():
+            return p, task
+    try:
+        ms_num = int(task.get("milestone_number") or 0)
+        ms_list = client.get("/api/milestones", timeout=10.0).json().get("milestones", [])
+        ms = next((m for m in ms_list if m.get("number") == ms_num), None)
+        if ms and not ms.get("repo_root") and not no_worktrees and ms_num > 0:
+            _auto_enable_milestone_worktrees(
+                client,
+                milestone_number=ms_num,
+                workspace=default_workspace,
+                copy_files=copy_files,
+            )
+            ms_list = client.get("/api/milestones", timeout=10.0).json().get("milestones", [])
+            ms = next((m for m in ms_list if m.get("number") == ms_num), None)
+        if ms and ms.get("worktree_mode") == "per_task":
+            resp = client.post(
+                f"/api/tasks/{task['id']}/worktree",
+                json={"agent": agent},
+                timeout=30.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            updated_task = data.get("task") or task
+            wt = data.get("worktree") or {}
+            created_path = wt.get("worktree_path") or updated_task.get("worktree_path")
+            if created_path:
+                action = "Reusing" if wt.get("reused") else "Created"
+                log("INFO", f"{action} task worktree: {created_path} (branch={updated_task.get('worktree_branch')})")
+                return Path(created_path), updated_task
+    except Exception as exc:
+        log("ERROR", f"Failed to prepare isolated worktree for task #{task['id']}: {exc}")
+        return None, task
+    return default_workspace, task
+
+
+def process_event(
+    client: httpx.Client,
+    args: argparse.Namespace,
+    api_base: str,
+    workspace: Path,
+    *,
+    task_id: int,
+    trigger_kind: str,
+    trigger_body: str,
+    rules_text: str,
+    run_counts: dict[int, int],
+) -> tuple[bool, bool, dict[str, Any] | None]:
+    """Handle one actionable event. Returns (cli_invoked, interrupted, cooldown_info)."""
+    wait_until_unpaused(client, args.agent)
+    task = fetch_task_detail(client, task_id, args.agent)
+    if args.milestone > 0 and task.get("milestone_number") != args.milestone:
+        log(
+            "INFO",
+            f"Skipping M{task.get('milestone_number')}/{task['task_number']} "
+            f"(filtered to --milestone {args.milestone}).",
+        )
+        return False, False, None
+
+    runs = run_counts.get(task_id, 0)
+    if args.max_runs_per_task > 0 and runs >= args.max_runs_per_task:
+        log(
+            "WARN",
+            f"Safety cap reached ({runs}/{args.max_runs_per_task} runs) on "
+            f"M{task['milestone_number']}/{task['task_number']}; escalating to human.",
+        )
+        if not args.dry_run:
+            client.post(
+                f"/api/tasks/{task_id}/messages",
+                json={
+                    "from_agent": args.agent,
+                    "to_agent": "human",
+                    "kind": "question",
+                    "body": (
+                        f"Runner safety limit ({runs}/{args.max_runs_per_task} CLI invocations) reached "
+                        f"for {task['task_number']}. Paused for human review."
+                    ),
+                },
+                timeout=15.0,
+            )
+        return False, False, None
+
+    if not args.dry_run:
+        effective_workspace, task = _resolve_task_workspace(
+            client,
+            task,
+            args.agent,
+            workspace,
+            no_worktrees=getattr(args, "no_worktrees", False),
+            copy_files=getattr(args, "copy_files", ""),
+        )
+        if effective_workspace is None:
+            log("ERROR", f"Skipping M{task['milestone_number']}/{task['task_number']} because isolated worktree setup failed.")
+            return False, False, None
+    else:
+        effective_workspace = Path(task["worktree_path"]) if task.get("worktree_path") else workspace
+
+    rev_used = task.get("review_rounds", 0)
+    rev_max = task.get("max_review_rounds")
+    rev_tag = f" | rev {rev_used}/{rev_max}" if rev_max else ""
+    log(
+        "INFO",
+        f"Handling M{task['milestone_number']}/{task['task_number']} "
+        f"({task['title']}) — trigger={trigger_kind}{rev_tag} | run {runs + 1}/{args.max_runs_per_task or '∞'}",
+    )
+    prompt = build_prompt(
+        agent=args.agent,
+        workspace=effective_workspace,
+        task=task,
+        trigger_kind=trigger_kind,
+        trigger_body=trigger_body,
+        rules_text=rules_text,
+    )
+    run_counts[task_id] = runs + 1
+
+    before_git, before_hashes = _git_dirty_hashes(effective_workspace) if not args.dry_run else ({}, {})
+    rc, interrupted, recent_lines = invoke_worker_cli(args, api_base, task_id, effective_workspace, prompt)
+    cooldown_info: dict[str, Any] | None = None
+
+    if not args.dry_run:
+        # Check current status after CLI exit to decide whether to auto-hold & checkpoint.
+        try:
+            post_task = fetch_task_detail(client, task_id, args.agent)
+            post_status = post_task.get("status", "")
+        except Exception:
+            post_status = ""
+
+        if interrupted:
+            _save_auto_checkpoint(
+                client,
+                task_id=task_id,
+                agent=args.agent,
+                workspace=effective_workspace,
+                before_git=before_git,
+                before_hashes=before_hashes,
+                reason="worker_interrupted (Ctrl+C)",
+                summary="Worker was interrupted manually mid-task. Resume from modified files and conversation history.",
+                set_on_hold=True,
+            )
+        elif rc != 0:
+            is_quota, quota_line, unavailable_until, has_det = _detect_quota_exhaustion(recent_lines)
+            if is_quota:
+                _report_quota_exhausted(
+                    client,
+                    task_id=task_id,
+                    agent=args.agent,
+                    workspace=effective_workspace,
+                    before_git=before_git,
+                    before_hashes=before_hashes,
+                    rc=rc,
+                    quota_note=quota_line,
+                    unavailable_until=unavailable_until,
+                )
+                cooldown_info = {
+                    "task_id": task_id,
+                    "unavailable_until": unavailable_until,
+                    "has_deterministic_until": has_det,
+                    "probe_count": 0,
+                    "parked": False,
+                }
+            else:
+                _save_auto_checkpoint(
+                    client,
+                    task_id=task_id,
+                    agent=args.agent,
+                    workspace=effective_workspace,
+                    before_git=before_git,
+                    before_hashes=before_hashes,
+                    reason=f"worker_exited (rc={rc})",
+                    summary=f"Worker CLI exited with non-zero status {rc} before submitting for review.",
+                    set_on_hold=True,
+                )
+        elif post_status == "in_progress":
+            _save_auto_checkpoint(
+                client,
+                task_id=task_id,
+                agent=args.agent,
+                workspace=effective_workspace,
+                before_git=before_git,
+                before_hashes=before_hashes,
+                reason="worker_exited_in_progress",
+                summary="Worker CLI exited while task was still in_progress (without calling ask_question or submit_for_review).",
+                set_on_hold=True,
+            )
+        elif post_status == "needs_info":
+            # Save modified files alongside the worker's question without changing needs_info.
+            _save_auto_checkpoint(
+                client,
+                task_id=task_id,
+                agent=args.agent,
+                workspace=effective_workspace,
+                before_git=before_git,
+                before_hashes=before_hashes,
+                reason="waiting_for_supervisor",
+                summary="Worker paused waiting for answer to its question.",
+                set_on_hold=False,
+            )
+
+    return True, interrupted, cooldown_info
+
+
+def _scan_and_process_queued(
+    client: httpx.Client,
+    args: argparse.Namespace,
+    api_base: str,
+    workspace: Path,
+    *,
+    rules_text: str,
+    run_counts: dict[int, int],
+    handled_task_ids: set[int],
+    stop_if_paused: bool = True,
+) -> tuple[bool, bool, dict[str, Any] | None, int | None]:
+    """Scan board for queued tasks assigned to this agent (skipping done/failed/reassigned)."""
+    any_ran = False
+    current_tid: int | None = None
+    for status in ("changes_requested", "on_hold", "todo", "needs_info"):
+        params: dict[str, Any] = {"status": status, "assigned_agent": args.agent}
+        if args.milestone > 0:
+            params["milestone_number"] = args.milestone
+        queued = client.get("/api/tasks", params=params, timeout=15.0).json().get("tasks", [])
+        for t in queued:
+            # If agent got paused mid-scan, only continue finishing changes_requested tasks.
+            if stop_if_paused and status != "changes_requested" and _is_agent_paused(client, args.agent):
+                return any_ran, False, None, current_tid
+            detail = fetch_task_detail(client, t["id"], args.agent)
+            msgs = detail.get("messages", [])
+            last_msg = msgs[-1] if msgs else {"kind": "delegate", "body": detail.get("description", "")}
+            if status == "needs_info":
+                # Only auto-resume needs_info if an answer arrived after the question.
+                if last_msg.get("kind") != "answer":
+                    continue
+                trig_kind = "answer"
+            elif status == "changes_requested":
+                trig_kind = "review_feedback"
+            elif status == "on_hold":
+                trig_kind = "resume"
+            else:
+                trig_kind = "delegate"
+
+            current_tid = t["id"]
+            ran, interrupted, cooldown_info = process_event(
+                client,
+                args,
+                api_base,
+                workspace,
+                task_id=t["id"],
+                trigger_kind=trig_kind,
+                trigger_body=last_msg.get("body", ""),
+                rules_text=rules_text,
+                run_counts=run_counts,
+            )
+            if ran:
+                any_ran = True
+                handled_task_ids.add(t["id"])
+            if cooldown_info:
+                return any_ran, interrupted, cooldown_info, current_tid
+            if interrupted:
+                return any_ran, True, None, current_tid
+            if ran and args.once:
+                return any_ran, False, None, current_tid
+    return any_ran, False, None, current_tid
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Long-polling CLI runner that executes --cmd only when work arrives."
+    )
+    parser.add_argument(
+        "--workspace",
+        "--repo",
+        dest="workspace",
+        required=True,
+        help="Target workspace or repository directory.",
+    )
+    parser.add_argument("--agent", default="worker-1", help="Worker agent name (default: worker-1).")
+    parser.add_argument("--api", default=DEFAULT_API_URL, help="Task Board API base URL.")
+    parser.add_argument(
+        "--cmd",
+        default=DEFAULT_CMD,
+        help="Command template with {prompt}, {prompt_file}, and {workspace} (or set TASKBOARD_AGENT_CMD). Pipes prompt on stdin if neither prompt placeholder is used.",
+    )
+    parser.add_argument("--model", default="", help="Optional model default sent on registration (auto-detected from --cmd if omitted).")
+    parser.add_argument("--tier", default="", choices=["", "fast", "balanced", "high"], help="Optional tier default (fast|balanced|high).")
+    parser.add_argument("--capabilities", default="", help="Optional comma-separated capability tags (e.g. 'backend,tests,docs').")
+    parser.add_argument("--notes", default="", help="Optional 1-line notes/strengths default for the UI profile catalog.")
+    parser.add_argument(
+        "--milestone",
+        type=int,
+        default=0,
+        help="Only process tasks in this milestone number (0 = all).",
+    )
+    parser.add_argument("--wait", type=int, default=60, help="Long-poll timeout in seconds (default: 60).")
+    parser.add_argument(
+        "--max-runs-per-task",
+        type=int,
+        default=8,
+        help="Safety cap on CLI invocations per task in this session (0 = unlimited, default: 8).",
+    )
+    parser.add_argument(
+        "--from-beginning",
+        action="store_true",
+        help="Start inbox cursor at since_id=0 instead of latest.",
+    )
+    parser.add_argument("--once", action="store_true", help="Exit after handling one actionable event.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print generated command and prompt without executing --cmd.",
+    )
+    parser.add_argument(
+        "--no-worktrees",
+        action="store_true",
+        help="Disable auto-enabling per_task git worktrees for --milestone.",
+    )
+    parser.add_argument(
+        "--copy-files",
+        default="",
+        help="Comma-separated gitignored relative files to copy when auto-enabling worktrees (e.g. '.env,local.properties').",
+    )
+    args = parser.parse_args()
+
+    if not args.cmd:
+        parser.error("Provide --cmd \"...\" or set the AICREWDECK_AGENT_CMD environment variable.")
+
+    workspace = Path(args.workspace).resolve()
+    if not workspace.exists():
+        log("ERROR", f"Workspace path does not exist: {workspace}")
+        return 2
+
+    api_base = args.api.rstrip("/")
+    wait_sec = max(1, min(args.wait, 120))
+    model_default = args.model.strip() or _extract_model_from_cmd(args.cmd)
+
+    with httpx.Client(base_url=api_base, timeout=wait_sec + 15.0, trust_env=False) as client:
+        # 1. Handshake registration -> pull live worker rules & prepopulate profile defaults
+        while True:
+            try:
+                reg = client.post(
+                    "/api/agents/register",
+                    json={
+                        "name": args.agent,
+                        "role": "worker",
+                        "model": model_default or None,
+                        "tier": args.tier or None,
+                        "capabilities": args.capabilities or None,
+                        "notes": args.notes or None,
+                    },
+                    timeout=5.0,
+                )
+                reg.raise_for_status()
+                reg_data = reg.json()
+                break
+            except KeyboardInterrupt:
+                log("INFO", "Stopped.")
+                return 0
+            except Exception as exc:
+                log("WARN", f"Waiting for Task Board API at {api_base} ({exc}); retrying in 2s...")
+                try:
+                    time.sleep(2.0)
+                except KeyboardInterrupt:
+                    log("INFO", "Stopped.")
+                    return 0
+
+        rules_version = reg_data["rules_version"]
+        rules_text = reg_data["rules"]["combined"]
+        agent_info = reg_data.get("agent", {})
+        log(
+            "INFO",
+            f"Registered '{args.agent}' (role=worker, rules v{rules_version}, "
+            f"model={agent_info.get('model') or 'default'}, tier={agent_info.get('tier') or 'unset'}) "
+            f"| workspace={workspace} | api={api_base}",
+        )
+
+        # Auto-enable per_task isolated sibling worktrees for git-backed milestones (unless opted out).
+        if not args.no_worktrees and not args.dry_run and args.milestone > 0:
+            _auto_enable_milestone_worktrees(
+                client,
+                milestone_number=args.milestone,
+                workspace=workspace,
+                copy_files=args.copy_files,
+            )
+
+        # Initialize cursor at current board tail unless --from-beginning is set.
+        if args.from_beginning:
+            cursor = 0
+        else:
+            board = client.get("/api/board", timeout=15.0).json()
+            cursor = int(board.get("last_message_id", 0))
+
+        # 2. Pick up any already-queued tasks (changes_requested, on_hold, todo, or answered needs_info).
+        run_counts: dict[int, int] = {}
+        handled_task_ids_on_boot: set[int] = set()
+        pending_cooldown: dict[str, Any] | None = None
+        current_task_id: int | None = None
+
+        if _wait_while_agent_paused(client, args.agent):
+            board = client.get("/api/board", timeout=15.0).json()
+            cursor = max(cursor, int(board.get("last_message_id", cursor)))
+
+        ran_boot, interrupted_boot, cd_boot, current_task_id = _scan_and_process_queued(
+            client,
+            args,
+            api_base,
+            workspace,
+            rules_text=rules_text,
+            run_counts=run_counts,
+            handled_task_ids=handled_task_ids_on_boot,
+        )
+        if cd_boot:
+            pending_cooldown = cd_boot
+        if interrupted_boot:
+            return 0
+        if ran_boot and args.once and not cd_boot:
+            return 0
+
+        # 3. Persistent long-poll loop (zero idle LLM turns; respects board pause, per-agent pause & cooldowns).
+        log("INFO", f"Listening for tasks/feedback (since_id={cursor}, wait={wait_sec}s)... Ctrl+C to stop.")
+        while True:
+            try:
+                wait_until_unpaused(client, args.agent)
+                # If agent is paused and has NO active current task, wait cleanly and resync board on resume.
+                if current_task_id is None and _is_agent_paused(client, args.agent):
+                    _wait_while_agent_paused(client, args.agent)
+                    board_tail = int(client.get("/api/board", timeout=15.0).json().get("last_message_id", cursor))
+                    ran_r, intr_r, cd_r, current_task_id = _scan_and_process_queued(
+                        client,
+                        args,
+                        api_base,
+                        workspace,
+                        rules_text=rules_text,
+                        run_counts=run_counts,
+                        handled_task_ids=handled_task_ids_on_boot,
+                    )
+                    cursor = max(cursor, board_tail)
+                    if cd_r:
+                        pending_cooldown = cd_r
+                    if intr_r:
+                        return 0
+                    if ran_r and args.once and not cd_r:
+                        return 0
+                    continue
+
+                poll_wait = wait_sec
+                if pending_cooldown is not None:
+                    cd_tid = pending_cooldown["task_id"]
+                    until_dt = _parse_iso_utc(pending_cooldown.get("unavailable_until"))
+                    now_utc = datetime.now(timezone.utc)
+                    remaining = (until_dt - now_utc).total_seconds() if until_dt else 0.0
+                    cleared_early = _agent_quota_cleared(client, args.agent)
+                    parked = bool(pending_cooldown.get("parked"))
+
+                    if cleared_early:
+                        cd_task = fetch_task_detail(client, cd_tid, args.agent)
+                        pending_cooldown = None
+                        if (
+                            cd_task.get("status") == "on_hold"
+                            and cd_task.get("assigned_agent") == args.agent
+                            and not _is_agent_paused(client, args.agent)
+                        ):
+                            log(
+                                "INFO",
+                                f"Operator/board cleared cooldown — resuming M{cd_task['milestone_number']}/{cd_task['task_number']}...",
+                            )
+                            current_task_id = cd_tid
+                            ran, interrupted, next_cd = process_event(
+                                client,
+                                args,
+                                api_base,
+                                workspace,
+                                task_id=cd_tid,
+                                trigger_kind="resume",
+                                trigger_body="Operator/board cleared cooldown — resuming from saved checkpoint.",
+                                rules_text=rules_text,
+                                run_counts=run_counts,
+                            )
+                            if next_cd:
+                                pending_cooldown = next_cd
+                            if interrupted:
+                                return 0
+                            if ran and args.once and not next_cd:
+                                return 0
+                            continue
+                        else:
+                            if current_task_id == cd_tid and cd_task.get("status") in ("done", "failed"):
+                                current_task_id = None
+                            elif cd_task.get("assigned_agent") != args.agent:
+                                current_task_id = None
+                            log(
+                                "INFO",
+                                f"Skipping auto-resume of M{cd_task['milestone_number']}/{cd_task['task_number']} "
+                                f"(status={cd_task.get('status')}, assigned_agent={cd_task.get('assigned_agent')}, "
+                                f"paused={_is_agent_paused(client, args.agent)}).",
+                            )
+                    elif parked:
+                        poll_wait = wait_sec
+                    elif remaining <= 0:
+                        cd_task = fetch_task_detail(client, cd_tid, args.agent)
+                        if (
+                            cd_task.get("status") != "on_hold"
+                            or cd_task.get("assigned_agent") != args.agent
+                            or _is_agent_paused(client, args.agent)
+                        ):
+                            if current_task_id == cd_tid and cd_task.get("status") in ("done", "failed"):
+                                current_task_id = None
+                            elif cd_task.get("assigned_agent") != args.agent:
+                                current_task_id = None
+                            pending_cooldown = None
+                            log(
+                                "INFO",
+                                f"Skipping probe/resume of M{cd_task['milestone_number']}/{cd_task['task_number']} "
+                                f"(status={cd_task.get('status')}, assigned_agent={cd_task.get('assigned_agent')}, "
+                                f"paused={_is_agent_paused(client, args.agent)}).",
+                            )
+                        else:
+                            healthy, p_intr, next_det_until, has_det, p_detail = _probe_worker_cli(args, workspace)
+                            if p_intr:
+                                return 0
+                            if healthy:
+                                log(
+                                    "INFO",
+                                    f"Quota probe returned PONG — clearing cooldown and resuming M{cd_task['milestone_number']}/{cd_task['task_number']}...",
+                                )
+                                try:
+                                    client.post(f"/api/agents/{args.agent}/resume", timeout=5.0)
+                                except Exception:
+                                    pass
+                                pending_cooldown = None
+                                current_task_id = cd_tid
+                                ran, interrupted, next_cd = process_event(
+                                    client,
+                                    args,
+                                    api_base,
+                                    workspace,
+                                    task_id=cd_tid,
+                                    trigger_kind="resume",
+                                    trigger_body="Quota probe returned PONG — resuming from saved checkpoint.",
+                                    rules_text=rules_text,
+                                    run_counts=run_counts,
+                                )
+                                if next_cd:
+                                    pending_cooldown = next_cd
+                                if interrupted:
+                                    return 0
+                                if ran and args.once and not next_cd:
+                                    return 0
+                                continue
+                            else:
+                                p_count = int(pending_cooldown.get("probe_count", 0)) + 1
+                                if has_det and next_det_until:
+                                    pending_cooldown["unavailable_until"] = next_det_until
+                                    pending_cooldown["probe_count"] = p_count
+                                    log("WARN", f"Probe #{p_count} still exhausted; deterministic retry at {next_det_until}.")
+                                    try:
+                                        client.post(
+                                            f"/api/agents/{args.agent}/quota",
+                                            json={
+                                                "quota_status": "exhausted",
+                                                "unavailable_until": next_det_until,
+                                                "quota_note": p_detail[:600],
+                                            },
+                                            timeout=5.0,
+                                        )
+                                    except Exception:
+                                        pass
+                                elif p_count >= len(_PROBE_BACKOFF_SEC):
+                                    pending_cooldown["parked"] = True
+                                    pending_cooldown["probe_count"] = p_count
+                                    pending_cooldown["unavailable_until"] = None
+                                    log(
+                                        "WARN",
+                                        f"Quota probe stopped after {p_count} attempts ({p_detail}). "
+                                        f"Staying alive and waiting for Resume Agent / Resume Now in UI.",
+                                    )
+                                    try:
+                                        client.post(
+                                            f"/api/agents/{args.agent}/quota",
+                                            json={
+                                                "quota_status": "exhausted",
+                                                "unavailable_until": None,
+                                                "quota_note": f"Auto-probe paused after {p_count} attempts: {p_detail}"[:600],
+                                            },
+                                            timeout=5.0,
+                                        )
+                                        client.post(
+                                            f"/api/tasks/{cd_tid}/messages",
+                                            json={
+                                                "from_agent": "board",
+                                                "to_agent": "human",
+                                                "kind": "question",
+                                                "body": (
+                                                    f"Worker '{args.agent}' is still quota-exhausted after {p_count} lightweight "
+                                                    f"probes on {cd_task['task_number']}. Auto-probing paused to avoid noise; "
+                                                    f"click Resume Agent / Resume Now once quota is restored."
+                                                ),
+                                            },
+                                            timeout=10.0,
+                                        )
+                                    except Exception:
+                                        pass
+                                else:
+                                    backoff = _PROBE_BACKOFF_SEC[p_count]
+                                    new_until = (datetime.now(timezone.utc) + timedelta(seconds=backoff)).isoformat()
+                                    pending_cooldown["probe_count"] = p_count
+                                    pending_cooldown["unavailable_until"] = new_until
+                                    log(
+                                        "WARN",
+                                        f"Probe #{p_count} failed ({p_detail}); next ping probe in {backoff // 60}m ({new_until}).",
+                                    )
+                                    try:
+                                        client.post(
+                                            f"/api/agents/{args.agent}/quota",
+                                            json={
+                                                "quota_status": "exhausted",
+                                                "unavailable_until": new_until,
+                                                "quota_note": p_detail[:600],
+                                            },
+                                            timeout=5.0,
+                                        )
+                                    except Exception:
+                                        pass
+                    else:
+                        poll_wait = min(wait_sec, max(1, int(math.ceil(remaining))))
+                        log(
+                            "INFO",
+                            f"Waiting for quota cooldown on task #{cd_tid} "
+                            f"({int(math.ceil(remaining))}s remaining; polling {poll_wait}s for Resume Now / takeover)...",
+                        )
+
+                data = fetch_inbox_interruptible(
+                    client,
+                    agent=args.agent,
+                    since_id=cursor,
+                    wait_sec=poll_wait,
+                )
+            except KeyboardInterrupt:
+                log("INFO", "Stopped.")
+                return 0
+            except Exception as exc:
+                log("WARN", f"Connection error ({exc}); waiting for API to come back...")
+                while True:
+                    try:
+                        time.sleep(2.0)
+                        h = client.get("/api/health", timeout=3.0)
+                        h.raise_for_status()
+                        log("INFO", f"Reconnected! Listening for tasks/feedback (since_id={cursor}, wait={wait_sec}s)...")
+                        break
+                    except KeyboardInterrupt:
+                        log("INFO", "Stopped.")
+                        return 0
+                    except Exception:
+                        continue
+                continue
+
+            if data.get("rules_updated") and data.get("rules"):
+                rules_version = data["rules_version"]
+                rules_text = data["rules"]["combined"]
+                log("INFO", f"Reloaded live protocol rules v{rules_version}.")
+
+            cursor = max(cursor, int(data.get("last_id", cursor)))
+            messages = data.get("messages", [])
+            for msg in messages:
+                kind = msg.get("kind", "")
+                tid = msg["task_id"]
+                m_label = f"M{msg['milestone_number']}/{msg['task_number']}"
+                if kind in ACTIONABLE_KINDS:
+                    if tid in handled_task_ids_on_boot and kind == "delegate":
+                        handled_task_ids_on_boot.discard(tid)
+                        continue
+                    # While paused, only continue events for the current active task (finish it, then pause).
+                    if _is_agent_paused(client, args.agent):
+                        if kind == "delegate" or (current_task_id is not None and tid != current_task_id):
+                            log(
+                                "INFO",
+                                f"Agent '{args.agent}' is paused — deferring new {kind} on {m_label} until resumed.",
+                            )
+                            continue
+                    if pending_cooldown and pending_cooldown.get("task_id") == tid:
+                        pending_cooldown = None
+                    try:
+                        current_task_id = tid
+                        ran, interrupted, cooldown_info = process_event(
+                            client,
+                            args,
+                            api_base,
+                            workspace,
+                            task_id=tid,
+                            trigger_kind=kind,
+                            trigger_body=msg.get("body", ""),
+                            rules_text=rules_text,
+                            run_counts=run_counts,
+                        )
+                    except KeyboardInterrupt:
+                        log("INFO", "Stopped.")
+                        return 0
+                    if cooldown_info:
+                        pending_cooldown = cooldown_info
+                    if interrupted:
+                        return 0
+                    if ran and args.once and not cooldown_info:
+                        return 0
+                elif kind == "result":
+                    if current_task_id == tid:
+                        current_task_id = None
+                    if _is_agent_paused(client, args.agent):
+                        log("INFO", f"{m_label} approved by {msg['from_agent']}! Agent is paused — holding until resumed.")
+                    else:
+                        log("INFO", f"{m_label} approved by {msg['from_agent']}! Returning to wait loop...")
+                elif kind == "error":
+                    if current_task_id == tid:
+                        current_task_id = None
+                    log("INFO", f"{m_label} {msg['from_agent']} (error): {msg.get('body', '')[:120]}")
+                else:
+                    log("INFO", f"{m_label} {msg['from_agent']} ({kind}): {msg.get('body', '')[:120]}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
