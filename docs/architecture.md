@@ -139,7 +139,8 @@ stateDiagram-v2
 
 | File | Responsibility |
 | --- | --- |
-| `backend/db.py` | SQLite WAL schema, auto-migrations, task/review/pause/quota/metrics/rules/proposal CRUD, `DEFAULT_RULES` |
+| `backend/default_rules/*.md` | Seed/default protocol rules (`shared.md`, `supervisor.md`, `worker.md`) loaded into SQLite |
+| `backend/db.py` | SQLite WAL schema, auto-migrations, task/review/pause/quota/metrics/rules/proposal CRUD |
 | `backend/events.py` | In-memory `EventHub`: SSE broadcast queues, `asyncio.Event` long-poll waiters, 200-line activity ring buffer |
 | `backend/worktrees.py` | Safe sibling git worktree harness (`create`, `list`, `sync`, `merge --ff-only`, `remove`) |
 | `backend/main.py` | FastAPI REST API, SSE stream, SPA serving (`frontend/dist`), automatic claim/approve worktree orchestration |

@@ -1,0 +1,22 @@
+## Shared Collaboration Rules
+- Use exact `task_id`, `milestone_number`, and `task_number` returned by the board.
+- Keep messages concise, concrete, and actionable (reference relevant files, artifacts, identifiers, and verification output).
+- Lifecycle & status flow:
+  `backlog` -> `todo` -> `in_progress` -> `in_review` -> (`changes_requested` -> `in_progress` -> `in_review`)* -> `done` (or `failed`).
+  - `needs_info`: waiting for an answer/clarification. `on_hold`: paused/interrupted mid-task with a saved `checkpoint`.
+  - Workers ignore `backlog` tasks and NEVER mark a task `done` directly. Only the `supervisor` (source agent) or `human` can approve and complete a task after review.
+- If a response indicates `board_paused: true` (or returns 409 "Board is paused"), do NOT claim or activate new tasks until resumed.
+- Token hygiene: keep messages concise (summary, changed files/artifacts, check results—never paste huge logs or full diffs into messages).
+- Message kinds:
+  - `delegate`: initial task assignment with full context and acceptance criteria.
+  - `status`: short progress updates while working or starting fixes.
+  - `question`: clarification needed from the source agent (auto-sets task to `needs_info`).
+  - `answer`: response to a question (auto-returns task to `in_progress`).
+  - `review_request`: worker submits finished work for review (auto-sets task to `in_review`).
+  - `review_feedback`: supervisor reports gaps/issues to fix (auto-sets task to `changes_requested`).
+  - `result`: supervisor approval summary when marking task `done`.
+  - `error`: unrecoverable blocker or failure details (`failed`).
+- Always pass the returned `last_id` back as `since_id` on your next `wait_for_updates` call so no message is missed.
+- Do not busy-poll in tight loops. Use `wait_for_updates` (long-poll, default `timeout=60`).
+- When a task includes `worktree_path` and `worktree_branch` (per-task worktree mode), work strictly inside `worktree_path` and commit changes on `worktree_branch` before `submit_for_review`. Do not edit the main milestone repo folder directly.
+- If any tool response includes `"rules_updated": true`, immediately adopt the new `rules` before continuing.

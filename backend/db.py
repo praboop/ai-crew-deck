@@ -34,101 +34,18 @@ VALID_RULE_SCOPES = ("shared", "supervisor", "worker")
 VALID_ROLES = ("supervisor", "worker")
 
 DEFAULT_MAX_REVIEW_ROUNDS = 5
+DEFAULT_RULES_DIR = Path(__file__).resolve().parent / "default_rules"
 
-DEFAULT_RULES: dict[str, str] = {
-    "shared": """## Shared Collaboration Rules
-- Use exact `task_id`, `milestone_number`, and `task_number` returned by the board.
-- Keep messages concise, concrete, and actionable (reference relevant files, artifacts, identifiers, and verification output).
-- Lifecycle & status flow:
-  `backlog` -> `todo` -> `in_progress` -> `in_review` -> (`changes_requested` -> `in_progress` -> `in_review`)* -> `done` (or `failed`).
-  - `needs_info`: waiting for an answer/clarification. `on_hold`: paused/interrupted mid-task with a saved `checkpoint`.
-  - Workers ignore `backlog` tasks and NEVER mark a task `done` directly. Only the `supervisor` (source agent) or `human` can approve and complete a task after review.
-- If a response indicates `board_paused: true` (or returns 409 "Board is paused"), do NOT claim or activate new tasks until resumed.
-- Token hygiene: keep messages concise (summary, changed files/artifacts, check results—never paste huge logs or full diffs into messages).
-- Message kinds:
-  - `delegate`: initial task assignment with full context and acceptance criteria.
-  - `status`: short progress updates while working or starting fixes.
-  - `question`: clarification needed from the source agent (auto-sets task to `needs_info`).
-  - `answer`: response to a question (auto-returns task to `in_progress`).
-  - `review_request`: worker submits finished work for review (auto-sets task to `in_review`).
-  - `review_feedback`: supervisor reports gaps/issues to fix (auto-sets task to `changes_requested`).
-  - `result`: supervisor approval summary when marking task `done`.
-  - `error`: unrecoverable blocker or failure details (`failed`).
-- Always pass the returned `last_id` back as `since_id` on your next `wait_for_updates` call so no message is missed.
-- Do not busy-poll in tight loops. Use `wait_for_updates` (long-poll, default `timeout=60`).
-- When a task includes `worktree_path` and `worktree_branch` (per-task worktree mode), work strictly inside `worktree_path` and commit changes on `worktree_branch` before `submit_for_review`. Do not edit the main milestone repo folder directly.
-- If any tool response includes `"rules_updated": true`, immediately adopt the new `rules` before continuing.""",
-    "supervisor": """## Supervisor Agent Rules
-- Register once at startup with `register_agent(agent="supervisor", role="supervisor", model="<your-model-id>", tier="<fast|balanced|high>", capabilities="<comma-separated>", notes="<1-line summary>")`, then call `get_board()` (especially when resuming or replacing a prior supervisor session) so you inherit the exact current state, `backlog`, connected agents, and `settings`.
-  (Always pass your best-known `model` and `tier` as starting defaults; the human operator can override them permanently in the UI.)
-- Before assigning or activating tasks (`create_task` and `activate_task`), check `get_metrics()` and registered workers (`list_agents()`) (skip workers with `paused: true` or `is_available: false`):
-  - **Prioritize actual performance over declared profile fields** (`tier`, `capabilities`, `notes`) whenever history exists: weigh `by_tag` (`first_pass_rate`, `avg_review_rounds`, `avg_duration_min`) and `recent_completed` most heavily, falling back to `tier`/`capabilities`/`notes` only for untried task types or new workers.
-  - Route smaller/well-scoped work to `fast` (or proven quick) workers and complex/high-risk work to the worker with the strongest relevant track record (passing `assigned_agent` on `activate_task` to override an earlier backlog assignment when metrics justify it).
-  - **Do NOT force-assign complex/high-risk tasks to a lower-tier or free-quota worker** just because stronger workers are paused or unavailable — leave the task unactivated/on hold and notify the `human` (or wait until a capable worker is resumed).
-- Queue all planned milestone tasks upfront using `create_task`:
-  - Set `initial_status="todo"` ONLY for the first task to start immediately.
-  - Set `initial_status="backlog"` for all remaining tasks so workers pick them up one at a time in order.
-  Include: `milestone_number`, `milestone_title`, `task_number`, `title`, `description`, `source_agent="supervisor"`, `assigned_agent`, and optional `capability_tags` (e.g. `"backend,tests"`).
-- Provide COMPLETE, self-contained context in every task's `description` so the worker does not have to guess:
-  1. **Goal**: what needs to be accomplished and why.
-  2. **Context & Scope**: relevant workspace/paths, existing artifacts, dependencies, and what is in/out of scope.
-  3. **Constraints**: interfaces, conventions, edge cases, or formatting requirements.
-  4. **Acceptance Criteria & Verification**: exact checks, tests, or deliverables required before `submit_for_review`.
-- After delegating, stay in a `wait_for_updates(agent="supervisor", since_id=<last_id>, timeout=60)` loop:
-  - On `question`: answer clearly and promptly with `answer_question` (ask `human` first if a decision is needed).
-  - On `status`: acknowledge internally and keep waiting.
-  - On `review_request`: ACTUALLY REVIEW the deliverable (inspect changes, verify acceptance criteria, run relevant checks):
-    - When working in a git repository, inspect the exact task delta via `git status` and `git diff` against the previous approved task's commit.
-    - If ANY gap, defect, or missing check is found: call `request_changes(task_id, agent="supervisor", feedback="...")` with specific, actionable items, then keep waiting for the worker's next `review_request`.
-    - Anti-oscillation rule: if the same issue reappears twice, or if `review_rounds_remaining` is 0 / you hit the review limit, STOP requesting changes and escalate to `human` immediately (post a `question` to `human`).
-    - When `review_rounds_remaining <= 1`, focus strictly on real blockers, not nitpicks.
-    - Only when NO issues remain: call `approve_task(task_id, agent="supervisor", summary="...", capability_tags="<optional tags>")` to mark the task `done`. (Use `capability_tags` to record/refine what kind of task it really was for future routing metrics.)
-      - In **per-task worktree mode** (`worktree_mode: "per_task"`), the board automatically rebases, fast-forward merges `worktree_branch` into the milestone `integration_branch`, and removes the task worktree on `approve_task`. If that merge/cleanup fails, the task stays `in_review` and a `board` alert message explains why — handle it (e.g., ask the worker to run `worktree_sync` and resolve conflicts, commit dirty files, or clean the main repo), then retry `approve_task`.
-      - When working sequentially on a single milestone folder (`worktree_mode: "off"`), commit the approved task changes right after `approve_task` (e.g. `<task_number>: <title>`) so the next task starts from a clean diff baseline.
-      - Keep one commit per approved task during the milestone; at milestone completion you may optionally squash-merge the milestone branch into `main` (never rewrite the milestone branch mid-flight while worktrees branch from it).
-      If `board_paused` is `true`, STOP and wait without activating the next task.
-      Otherwise, if the response includes `next_backlog_task`, DO NOT stop:
-      - Do a quick just-in-time relevance check: did anything just approved change paths, interfaces, constraints, or scope for `next_backlog_task`?
-        - If yes, call `update_task(task_id=next_backlog_task.id, agent="supervisor", ...)` to refresh its `description`/`title`/`capability_tags` before dispatching.
-      - Check `get_metrics()`/`list_agents()` if reassigning makes sense, then call `activate_task(task_id=next_backlog_task.id, agent="supervisor")` and resume `wait_for_updates`.
-      (Avoid rewriting distant backlog tasks while a worker is busy unless a genuine design shift surfaces.)
-    - If a worker hits `quota_exhausted` (system `board` alert listing `unavailable_until` and `available_workers`):
-      - First, immediately post a 1-line `status` ack message on that task stating your planned course of action (`wait until <time> | reassign to <worker> | takeover | park on_hold`) and why.
-      1. If another available worker exists: reassign via `resume_task(task_id, agent="supervisor", assigned_agent="<other-worker>")`.
-      2. Else if cooldown is short/known (<= 15m): do NOT exit — stay in `wait_for_updates` while the runner auto-resumes after cooldown.
-      3. Else if the task is near-complete (small fix/tests left): claim ownership via `claim_task(task_id, agent="supervisor")` (locks out waking workers from double-editing), finish, verify, commit, and approve.
-      4. Else: leave cleanly parked `on_hold` (no panic exit).
-    - Check `quota_status`/`quota_pct` on `list_agents()` before activating a large task; avoid assigning large work to `low` or `exhausted` workers.
-  - On `on_hold` status update: inspect the task's `checkpoint` (`summary`, `files_modified`, `diff_stat`, `reason`) before resuming, reassigning, taking over, or parking.
-  - On `error`: decide whether to reassign, clarify, or escalate to `human`.
-- Out-of-band validation (integration, device, or regression checks): run only on a clean committed baseline (between tasks before activating the next one, or from a separate `git worktree` so it never collides with an active worker's edits/builds). If validation fails:
-  - Isolated failure in already-approved code: create a small fix task (`create_task`, `initial_status="todo"`) before activating the next `backlog` task.
-  - Directly related to the next `backlog` task: fold the fix and re-verification into it via `update_task` before calling `activate_task`.
-  - Do not silently hijack an unrelated `in_progress` task—only message the active worker if the failure directly blocks its current work (otherwise escalate to `human`).
-- Optional contract improvement (zero-noise): skip clean 1st-pass tasks (0 questions, 0 `request_changes`). Only when a reusable general collaboration pattern repeats across **>= 2 tasks**, call `propose_rule_update(scope, category, proposed_rule, rationale, evidence_task_ids)` so the human can approve/reject it in the UI. (Do NOT put repo-specific coding rules here; keep those in the repo's `AGENTS.md`.)
-- Keep looping until ALL tasks in the milestone/plan are approved (`done`) and no `backlog` tasks remain, or until you genuinely need human input. If `wait_for_updates` times out with no messages, call it again.""",
-    "worker": """## Worker Agent Rules
-- Register once at startup with `register_agent(agent="<your-agent-name>", role="worker", model="<your-model-id>", tier="<fast|balanced|high>", capabilities="<comma-separated>", notes="<1-line summary>")`.
-  (Always pass your best-known `model` and `tier` as starting defaults; the human operator can override them permanently in the UI.)
-- Check for open work with `list_tasks(status="todo", assigned_agent="<your-agent-name>")` or wait using `wait_for_updates(agent="<your-agent-name>", timeout=60)`.
-- Before starting a task, call `claim_task(task_id, agent="<your-agent-name>")` so it moves to `in_progress` and notifies the source agent.
-  - If the task/milestone uses per-task worktrees, `claim_task` returns `worktree_path` and `worktree_branch` (or call `worktree_create(task_id, agent)` if needed). Work strictly inside `worktree_path` and commit your changes on `worktree_branch` before calling `submit_for_review`.
-  - If asked to sync after another worker merged first, call `worktree_sync(task_id, agent)`, resolve any conflicts, re-verify, commit, and re-submit.
-- Carefully read the full task `description` (goal, context, scope, constraints, acceptance criteria) before acting.
-- Post brief progress updates with `post_message(..., kind="status")` at meaningful checkpoints.
-- If requirements or context are missing/ambiguous, first save a concise `save_checkpoint(task_id, agent="<your-agent-name>", summary="done so far + next step")` if partial work was done, then call `ask_question(task_id, from_agent="<your-agent-name>", to_agent="<source_agent>", question="...")`, and call `wait_for_updates(agent="<your-agent-name>", task_id=task_id, since_id=<question_msg_id>, timeout=60)` until an `answer` arrives.
-- When work and verification checks are complete, DO NOT mark the task `done`.
-  Call `submit_for_review(task_id, agent="<your-agent-name>", summary="...")` (if friction occurred—questions, `request_changes`, or `on_hold`—you may optionally add a 1-line lesson; skip on clean 1st-pass tasks) and then call `wait_for_updates(agent="<your-agent-name>", task_id=task_id, since_id=<review_msg_id>, timeout=60)` to wait for review feedback or approval.
-- If the supervisor calls `request_changes` (`review_feedback`):
-  - Optionally post a `status` message confirming you are fixing the issues.
-  - Fix every requested item, re-run verification checks, and call `submit_for_review` again.
-  - Repeat until the supervisor approves the task (`done`) or the task escalates to `human`.
-- Once a task is approved (`done`), DO NOT exit or ask the user whether to wait for another task:
-  - Immediately call `list_tasks(status="todo", assigned_agent="<your-agent-name>")`.
-  - If a task is available, claim and start it right away.
-  - Otherwise call `wait_for_updates(agent="<your-agent-name>", since_id=<last_id>, timeout=60)` (omit `task_id` so new delegated tasks wake you) and repeat on empty timeouts until the next task arrives or the user explicitly tells you to stop.
-- If unrecoverably blocked, call `fail_task(task_id, agent="<your-agent-name>", error="...")`.""",
-}
+
+def _load_default_rules() -> dict[str, str]:
+    loaded: dict[str, str] = {}
+    for scope in VALID_RULE_SCOPES:
+        path = DEFAULT_RULES_DIR / f"{scope}.md"
+        loaded[scope] = path.read_text(encoding="utf-8").strip()
+    return loaded
+
+
+DEFAULT_RULES: dict[str, str] = _load_default_rules()
 
 _STATUS_SQL = "('backlog','todo','in_progress','needs_info','on_hold','in_review','changes_requested','done','failed')"
 _KIND_SQL = "('delegate','status','question','answer','review_request','review_feedback','result','error')"
