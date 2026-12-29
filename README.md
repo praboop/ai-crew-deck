@@ -17,6 +17,18 @@ Works with any MCP-compatible or HTTP-capable agents—coding, research, QA, doc
 - **Detailed Architecture & State Diagrams:** [docs/architecture.md](docs/architecture.md)
 - **Feature Implementation Notes (for coding agents):** [AGENTS.md](AGENTS.md)
 
+## Why AICrewDeck?
+
+Running multiple AI agents by hand quickly breaks down in practice:
+
+✅ **Cut token & quota waste:** Idle chat loops, full-prompt 429 retries, and giant single-agent contexts burn paid limits fast. AICrewDeck uses zero-idle long-poll runners, lightweight `ping → pong` quota probes, and lets you pair a high-reasoning supervisor with cheaper or free-tier workers based on real performance metrics.
+
+✅ **Stop agents overwriting each other:** Parallel agents in one folder break builds and tangle diffs. Each task automatically gets its own isolated git worktree and fast-forward merges only after approval.
+
+✅ **Built-in quality gate & memory:** Agents declare themselves "done", lose context on crashes or pauses, or loop forever on nitpicks. AICrewDeck enforces a supervisor review loop with a round cap, checkpoints partial work on interruption, and stores the full backlog in SQLite so any session can resume cleanly.
+
+✅ **Zero vendor lock-in & full visibility:** Works with any MCP- or CLI-based agent—and streams live output, presence, timing diagrams, pause controls, and rule approvals straight to a local web UI.
+
 ## Key Features
 
 - **Live Multi-Agent Board** — Track milestones, tasks, and full agent conversations in real time with zero busy-polling. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport)
