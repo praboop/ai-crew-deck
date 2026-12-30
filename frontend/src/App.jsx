@@ -3058,7 +3058,7 @@ function TaskDetailPane({
                     <span className="msg-arrow">→</span>
                     <span>{m.to_agent}</span>
                   </span>
-                  <span className="msg-time">{formatTime(m.created_at)}</span>
+                  <span className="msg-time" style={{ fontFamily: "var(--mono)" }}>#{m.id} · {formatTime(m.created_at)}</span>
                 </div>
                 <p className="msg-text">{m.body}</p>
               </div>
@@ -3371,8 +3371,8 @@ function InboxDrawer({
                         <span className="msg-arrow">→</span>
                         <span>{root.to_agent}</span>
                       </span>
-                      <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <span>{formatTime(root.created_at)}</span>
+                      <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontFamily: "var(--mono)" }}>
+                        <span>DM #{root.id} · {formatTime(root.created_at)}</span>
                         {rootUnread ? (
                           <span className="dm-state-unread">{rootOut ? "⏳ queued" : "●"}</span>
                         ) : (
@@ -3423,8 +3423,8 @@ function InboxDrawer({
                                   <span className="msg-arrow">→</span>
                                   <span>{r.to_agent}</span>
                                 </span>
-                                <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                                  <span>{formatTime(r.created_at)}</span>
+                                <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontFamily: "var(--mono)" }}>
+                                  <span>DM #{r.id} · {formatTime(r.created_at)}</span>
                                   {rUnread ? (
                                     <span className="dm-state-unread">{rOut ? "⏳ queued" : "●"}</span>
                                   ) : (
@@ -3471,8 +3471,8 @@ function InboxDrawer({
                           {t.root.from_agent} <span className="msg-arrow">→</span> {t.root.to_agent}
                         </span>
                       </span>
-                      <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <span>{formatTime(t.root.created_at)}</span>
+                      <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontFamily: "var(--mono)" }}>
+                        <span>#{t.root.id} · {formatTime(t.root.created_at)}</span>
                         {t.answered && !t.isClosed && (
                           <span className="dm-state-read" title="Replied on task">✓ replied</span>
                         )}
@@ -3490,7 +3490,7 @@ function InboxDrawer({
                                 <span className="msg-arrow">→</span>
                                 <span>{r.to_agent}</span>
                               </span>
-                              <span className="msg-time">{formatTime(r.created_at)}</span>
+                              <span className="msg-time" style={{ fontFamily: "var(--mono)" }}>#{r.id} · {formatTime(r.created_at)}</span>
                             </div>
                             <p className="msg-text">{r.body}</p>
                           </div>
