@@ -3229,7 +3229,8 @@ function InboxDrawer({
     const out = [];
     if (filter === "action") {
       for (const t of taskThreads || []) {
-        if (!t.isClosed && !t.answered) {
+        const isActionKind = t.root?.kind === "question" || t.root?.kind === "error";
+        if (isActionKind && !t.isClosed && !t.answered) {
           out.push({ streamKey: t.threadKey, streamType: "task_thread", ts: t.ts, thread: t });
         }
       }
@@ -3459,10 +3460,12 @@ function InboxDrawer({
               if (entry.streamType === "task_thread") {
                 const t = entry.thread;
                 const isReplyingHere = activeTaskReplyKey === t.threadKey;
+                const isActionKind = t.root?.kind === "question" || t.root?.kind === "error";
+                const loud = isActionKind && !t.answered && !t.isClosed;
                 return (
                   <div
                     key={entry.streamKey}
-                    className={`unified-msg thread-card ${!t.answered && !t.isClosed ? "escalation is-unread" : "incoming is-read"}`}
+                    className={`unified-msg thread-card ${loud ? "escalation is-unread" : "incoming is-read"}`}
                   >
                     <div className="msg-meta">
                       <span className="msg-route">
@@ -3478,7 +3481,7 @@ function InboxDrawer({
                         )}
                       </span>
                     </div>
-                    <p className={`msg-text ${!t.answered && !t.isClosed ? "msg-text-unread" : ""}`}>{t.root.body}</p>
+                    <p className={`msg-text ${loud ? "msg-text-unread" : ""}`}>{t.root.body}</p>
 
                     {t.replies.length > 0 && (
                       <div className="thread-replies">
@@ -4768,7 +4771,8 @@ export default function App() {
         const humanMsg = msgs[lastHumanIdx];
         const answeredAfter = msgs.slice(lastHumanIdx + 1).some((m) => m.from_agent === "human");
         const tKey = `task:${t.id}:${humanMsg.id}`;
-        if (!answeredAfter && threadStates?.[tKey]?.status !== "closed") {
+        const isActionKind = humanMsg.kind === "question" || humanMsg.kind === "error";
+        if (isActionKind && !answeredAfter && threadStates?.[tKey]?.status !== "closed") {
           items.push({
             key: `msg-${humanMsg.id}`,
             type: "task_msg",

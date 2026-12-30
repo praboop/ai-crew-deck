@@ -578,7 +578,14 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "send_direct_message" not in sup_row["content"] and "blocked_by" in sup_row["content"]:
+            if sup_row and "supersedes/resolves" not in sup_row["content"] and "send_direct_message" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                for scope_key in ("shared", "supervisor"):
+                    conn.execute(
+                        "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = ?",
+                        (DEFAULT_RULES[scope_key], next_v, now, scope_key),
+                    )
+            elif sup_row and "send_direct_message" not in sup_row["content"] and "blocked_by" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 for scope_key in ("shared", "supervisor"):
                     conn.execute(
