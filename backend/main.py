@@ -314,9 +314,22 @@ def health():
     }
 
 
+PRESENCE_GRACE_SECONDS = 3.0
+
+
+def _broadcast_agent_presence(name: str) -> None:
+    for agent in db.list_agents():
+        if agent.get("name") == name:
+            hub.broadcast("agent_updated", {"agent": agent})
+            return
+
+
 @app.get("/api/board")
 def get_board():
-    return db.get_board()
+    board = db.get_board()
+    if isinstance(board.get("agents"), list):
+        board["agents"] = [hub.hydrate_agent_presence(a) for a in board["agents"]]
+    return board
 
 
 @app.post("/api/board/reset")
@@ -475,7 +488,55 @@ def get_metrics():
 
 @app.get("/api/agents")
 def list_agents():
-    return {"agents": db.list_agents(), "rules_version": db.get_rules_version()}
+    agents = [hub.hydrate_agent_presence(a) for a in db.list_agents()]
+    return {"agents": agents, "rules_version": db.get_rules_version()}
+
+
+@app.get("/api/agents/{name}/presence")
+async def agent_presence_stream(request: Request, name: str):
+    """Lightweight SSE stream held open by agent_runner.py / mcp_server.py for instant online/offline detection."""
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Agent name required")
+
+    async def gen():
+        became_online = hub.connect_presence(clean_name)
+        if became_online:
+            _broadcast_agent_presence(clean_name)
+        yield f"event: connected\ndata: {json.dumps({'agent': clean_name})}\n\n"
+        try:
+            elapsed = 0.0
+            while not hub.shutting_down:
+                await asyncio.sleep(1.0)
+                if await request.is_disconnected():
+                    break
+                elapsed += 1.0
+                if elapsed >= 10.0:
+                    elapsed = 0.0
+                    yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if hub.disconnect_presence(clean_name) and not hub.shutting_down:
+                async def _mark_offline_later(target: str) -> None:
+                    try:
+                        await asyncio.sleep(PRESENCE_GRACE_SECONDS)
+                        if not hub.shutting_down and hub.finish_presence_grace(target):
+                            _broadcast_agent_presence(target)
+                    except asyncio.CancelledError:
+                        pass
+
+                hub.set_presence_grace_task(clean_name, asyncio.create_task(_mark_offline_later(clean_name)))
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/agents/register")
@@ -531,6 +592,7 @@ def update_agent_profile(name: str, payload: AgentProfileUpdateRequest):
 def delete_agent(name: str):
     if not db.delete_agent(name):
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    hub.clear_presence(name)
     hub.broadcast("agent_removed", {"name": name})
     return {"ok": True, "name": name}
 

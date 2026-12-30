@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1361,11 +1362,67 @@ def main() -> int:
             )
             return 1
 
+    presence: _PresenceStream | None = None
+    if not args.dry_run:
+        presence = _PresenceStream(api_base, args.agent)
+        presence.start()
     try:
         return _run_main_loop(args, api_base, workspace, wait_sec, model_default)
     finally:
+        if presence is not None:
+            presence.stop()
         if lock is not None:
             lock.release()
+
+
+class _PresenceStream:
+    """Keeps a lightweight SSE connection open to /api/agents/{name}/presence for instant UI online/offline status."""
+
+    def __init__(self, api_base: str, agent: str) -> None:
+        self._url = f"{api_base}/api/agents/{urllib.parse.quote(agent, safe='')}/presence"
+        self._stop = threading.Event()
+        self._resp: httpx.Response | None = None
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            resp = self._resp
+            self._resp = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        self._thread.join(timeout=1.5)
+
+    def _loop(self) -> None:
+        timeout = httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)
+        while not self._stop.is_set():
+            try:
+                with httpx.Client(timeout=timeout, trust_env=False) as client:
+                    with client.stream("GET", self._url) as resp:
+                        if resp.status_code != 200:
+                            self._stop.wait(3.0)
+                            continue
+                        with self._lock:
+                            self._resp = resp
+                        try:
+                            for _ in resp.iter_lines():
+                                if self._stop.is_set():
+                                    break
+                        finally:
+                            with self._lock:
+                                if self._resp is resp:
+                                    self._resp = None
+            except Exception:
+                pass
+            if not self._stop.is_set():
+                self._stop.wait(2.0)
 
 
 def _run_main_loop(

@@ -11,7 +11,10 @@ Environment variables:
 
 from __future__ import annotations
 
+import atexit
 import os
+import threading
+import urllib.parse
 from typing import Any
 
 import httpx
@@ -58,6 +61,80 @@ AICrewDeck Handshake Protocol:
 mcp = _MCPApp("ai-crew-deck", instructions=HANDSHAKE_INSTRUCTIONS)
 
 
+class _PresenceStream:
+    """Holds one lightweight SSE stream to /api/agents/{name}/presence while this MCP process is alive."""
+
+    def __init__(self, api_base: str) -> None:
+        self._api_base = api_base
+        self._agent = ""
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._resp: httpx.Response | None = None
+        self._thread: threading.Thread | None = None
+
+    def ensure_agent(self, agent: str) -> None:
+        clean = agent.strip()
+        if not clean:
+            return
+        with self._lock:
+            if self._agent == clean and self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_locked()
+            self._agent = clean
+            self._stop = threading.Event()
+            stop_ev = self._stop
+            t = threading.Thread(target=self._loop, args=(clean, stop_ev), daemon=True)
+            self._thread = t
+            t.start()
+
+    def _stop_locked(self) -> None:
+        self._stop.set()
+        resp = self._resp
+        self._resp = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_locked()
+            t = self._thread
+        if t is not None:
+            t.join(timeout=1.0)
+
+    def _loop(self, agent: str, stop_ev: threading.Event) -> None:
+        url = f"{self._api_base}/api/agents/{urllib.parse.quote(agent, safe='')}/presence"
+        timeout = httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)
+        while not stop_ev.is_set():
+            try:
+                with httpx.Client(timeout=timeout, trust_env=False) as client:
+                    with client.stream("GET", url) as resp:
+                        if resp.status_code != 200:
+                            stop_ev.wait(3.0)
+                            continue
+                        with self._lock:
+                            if stop_ev is self._stop:
+                                self._resp = resp
+                        try:
+                            for _ in resp.iter_lines():
+                                if stop_ev.is_set():
+                                    break
+                        finally:
+                            with self._lock:
+                                if self._resp is resp:
+                                    self._resp = None
+            except Exception:
+                pass
+            if not stop_ev.is_set():
+                stop_ev.wait(2.0)
+
+
+_presence = _PresenceStream(API_BASE)
+atexit.register(_presence.stop)
+
+
 async def _request(
     method: str,
     path: str,
@@ -95,6 +172,7 @@ async def register_agent(
         raise ValueError("Provide an agent name (e.g. 'supervisor' or 'worker-1').")
     if final_role not in ("supervisor", "worker"):
         raise ValueError("role must be 'supervisor' or 'worker'.")
+    _presence.ensure_agent(final_agent)
     return await _request(
         "POST",
         "/api/agents/register",
@@ -568,4 +646,6 @@ async def wait_for_updates(
 
 
 if __name__ == "__main__":
+    if DEFAULT_AGENT:
+        _presence.ensure_agent(DEFAULT_AGENT)
     mcp.run()

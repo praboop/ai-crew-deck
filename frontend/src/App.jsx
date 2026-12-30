@@ -123,6 +123,13 @@ function formatUntilShort(iso, nowMs) {
 
 function getAgentPresence(agent, nowMs) {
   const seenMs = Date.parse(agent?.last_seen_at || "");
+  const seenSuffix = Number.isFinite(seenMs) ? ` · seen ${formatDuration(Math.max(0, nowMs - seenMs))} ago` : "";
+  if (agent?.presence_connected === true) {
+    return { status: "online", label: `Online (live SSE${seenSuffix})` };
+  }
+  if (agent?.presence_state === "offline") {
+    return { status: "offline", label: `Offline (disconnected${seenSuffix})` };
+  }
   if (!Number.isFinite(seenMs)) {
     return { status: "offline", label: "Offline (never seen)" };
   }

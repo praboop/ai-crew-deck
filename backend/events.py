@@ -32,16 +32,86 @@ class EventHub:
         self._agent_signals: dict[str, _Signal] = {}
         self._task_signals: dict[int, _Signal] = {}
         self._activity_buffers: dict[int, deque[str]] = {}
+        self._presence_counts: dict[str, int] = {}
+        self._presence_state: dict[str, str] = {}
+        self._presence_grace_tasks: dict[str, asyncio.Task[Any]] = {}
         self.shutting_down = False
 
     def begin_shutdown(self) -> None:
         self.shutting_down = True
+        for task in list(self._presence_grace_tasks.values()):
+            task.cancel()
+        self._presence_grace_tasks.clear()
         self.notify_all()
         for q in list(self._sse_queues):
             try:
                 q.put_nowait("")
             except asyncio.QueueFull:
                 pass
+
+    # ---- Live SSE Presence (in-memory refcount per agent, zero DB writes) ----
+
+    def hydrate_agent_presence(self, agent: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(agent, dict):
+            return agent
+        name = str(agent.get("name") or "").strip()
+        if not name:
+            return agent
+        count = self._presence_counts.get(name, 0)
+        out = dict(agent)
+        out["presence_connected"] = count > 0
+        if count > 0:
+            out["presence_state"] = "online"
+        elif name in self._presence_state:
+            out["presence_state"] = self._presence_state[name]
+        else:
+            out["presence_state"] = None
+        return out
+
+    def connect_presence(self, name: str) -> bool:
+        """Increment live SSE connection count. Returns True on 0 -> 1 or offline -> online."""
+        grace = self._presence_grace_tasks.pop(name, None)
+        if grace is not None:
+            grace.cancel()
+        prev_count = self._presence_counts.get(name, 0)
+        prev_state = self._presence_state.get(name)
+        self._presence_counts[name] = prev_count + 1
+        self._presence_state[name] = "online"
+        return prev_count == 0 or prev_state != "online"
+
+    def disconnect_presence(self, name: str) -> bool:
+        """Decrement live SSE connection count. Returns True when no live streams remain."""
+        prev_count = self._presence_counts.get(name, 0)
+        next_count = max(0, prev_count - 1)
+        if next_count == 0:
+            self._presence_counts.pop(name, None)
+            return True
+        self._presence_counts[name] = next_count
+        return False
+
+    def is_presence_connected(self, name: str) -> bool:
+        return self._presence_counts.get(name, 0) > 0
+
+    def set_presence_grace_task(self, name: str, task: asyncio.Task[Any]) -> None:
+        old = self._presence_grace_tasks.pop(name, None)
+        if old is not None:
+            old.cancel()
+        self._presence_grace_tasks[name] = task
+
+    def finish_presence_grace(self, name: str) -> bool:
+        """Mark agent offline after grace period if still disconnected."""
+        self._presence_grace_tasks.pop(name, None)
+        if self._presence_counts.get(name, 0) > 0:
+            return False
+        self._presence_state[name] = "offline"
+        return True
+
+    def clear_presence(self, name: str) -> None:
+        grace = self._presence_grace_tasks.pop(name, None)
+        if grace is not None:
+            grace.cancel()
+        self._presence_counts.pop(name, None)
+        self._presence_state.pop(name, None)
 
     # ---- Ephemeral Live Activity (in-memory only, zero DB writes) ----
 
@@ -74,6 +144,8 @@ class EventHub:
         self._sse_queues.discard(q)
 
     def broadcast(self, event_type: str, data: Any) -> None:
+        if event_type == "agent_updated" and isinstance(data, dict) and isinstance(data.get("agent"), dict):
+            data = {**data, "agent": self.hydrate_agent_presence(data["agent"])}
         payload = json.dumps({"type": event_type, "data": data})
         frame = f"event: {event_type}\ndata: {payload}\n\n"
         dead: list[asyncio.Queue[str]] = []
