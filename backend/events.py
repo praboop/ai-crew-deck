@@ -2,11 +2,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections import deque
 from typing import Any
 
 
 MAX_ACTIVITY_LINES = 200
+MAX_CONSOLE_LINES = 400
+MAX_CONSOLE_LINE_CHARS = 2000
+
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
+def _clean_console_line(raw: str) -> str:
+    """Strip ANSI escapes, collapse \\r progress updates, and cap line length."""
+    text = str(raw).rstrip("\r\n")
+    text = _ANSI_RE.sub("", text)
+    if "\r" in text:
+        parts = [p for p in text.split("\r") if p]
+        text = parts[-1] if parts else ""
+    if len(text) > MAX_CONSOLE_LINE_CHARS:
+        text = text[:MAX_CONSOLE_LINE_CHARS] + " … [truncated]"
+    return text
 
 
 class _Signal:
@@ -32,6 +49,7 @@ class EventHub:
         self._agent_signals: dict[str, _Signal] = {}
         self._task_signals: dict[int, _Signal] = {}
         self._activity_buffers: dict[int, deque[str]] = {}
+        self._console_buffers: dict[str, deque[str]] = {}
         self._presence_counts: dict[str, int] = {}
         self._presence_state: dict[str, str] = {}
         self._presence_grace_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -132,6 +150,32 @@ class EventHub:
 
     def clear_all_activity(self) -> None:
         self._activity_buffers.clear()
+
+    # ---- Ephemeral Per-Agent Console (in-memory only, zero DB writes) ----
+
+    def append_console(self, agent: str, lines: list[str]) -> list[str]:
+        clean_agent = (agent or "").strip()
+        if not clean_agent:
+            return []
+        cleaned = [_clean_console_line(line) for line in lines if line is not None]
+        if not cleaned:
+            return []
+        buf = self._console_buffers.get(clean_agent)
+        if buf is None:
+            buf = deque(maxlen=MAX_CONSOLE_LINES)
+            self._console_buffers[clean_agent] = buf
+        buf.extend(cleaned)
+        return cleaned
+
+    def get_console(self, agent: str) -> list[str]:
+        buf = self._console_buffers.get((agent or "").strip())
+        return list(buf) if buf else []
+
+    def clear_console(self, agent: str | None = None) -> None:
+        if agent is None:
+            self._console_buffers.clear()
+        else:
+            self._console_buffers.pop(agent.strip(), None)
 
     # ---- SSE (UI) ----
 

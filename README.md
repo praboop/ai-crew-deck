@@ -242,6 +242,7 @@ copilot mcp add ai-crew-deck `
 | `GET` | `/api/inbox` | Read/long-poll agent inbox (`?agent=supervisor&since_id=0&wait=60`, includes unread `direct_messages`) |
 | `GET` / `POST` | `/api/messages/direct` | List or send out-of-band `human ↔ agent` direct messages |
 | `POST` | `/api/messages/direct/read` | Mark direct messages as read (`ids` or `to_agent`) |
+| `POST` / `GET` | `/api/agents/{name}/console` | Append/read ephemeral per-agent live console (400-line ring, ANSI cleaned) |
 | `GET` / `PUT` / `DELETE` | `/api/resources` · `/api/resources/{name}` | List, create/update, or delete exclusive leases & port pools |
 | `POST` | `/api/resources/{name}/acquire` · `/release` · `/heartbeat` | Acquire/renew, release (or force-release), or heartbeat a resource lease |
 | `POST` | `/api/board/reset` | Selectively clear `tasks`, `direct_messages`, `agents`, `rules`, and/or `settings` |

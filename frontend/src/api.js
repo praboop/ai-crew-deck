@@ -49,6 +49,12 @@ export async function fetchActivity(taskId) {
   return res.json();
 }
 
+export async function fetchAgentConsole(agentName) {
+  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/console`);
+  if (!res.ok) return { agent: agentName, lines: [] };
+  return res.json();
+}
+
 export async function fetchMetrics() {
   const res = await fetch("/api/metrics");
   if (!res.ok) throw new Error(`Failed to fetch metrics (${res.status})`);
@@ -332,6 +338,7 @@ export function subscribeEvents(handlers, onStatusChange) {
     "task_created",
     "task_updated",
     "task_activity",
+    "agent_console",
     "message_created",
     "direct_message_created",
     "direct_messages_read",

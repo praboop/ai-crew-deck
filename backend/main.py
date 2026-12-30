@@ -399,6 +399,8 @@ def reset_board(payload: BoardResetRequest | None = None):
     )
     if req.tasks:
         hub.clear_all_activity()
+    if req.agents:
+        hub.clear_console()
     hub.broadcast("board_reset", {"cleared": result["cleared"]})
     hub.notify_all()
     return result
@@ -690,8 +692,26 @@ def delete_agent(name: str):
     if not db.delete_agent(name):
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
     hub.clear_presence(name)
+    hub.clear_console(name)
     hub.broadcast("agent_removed", {"name": name})
     return {"ok": True, "name": name}
+
+
+@app.post("/api/agents/{name}/console")
+def post_agent_console(name: str, payload: ActivityPostRequest):
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Agent name required")
+    added = hub.append_console(clean_name, payload.lines)
+    if added:
+        hub.broadcast("agent_console", {"agent": clean_name, "lines": added})
+    return {"ok": True, "agent": clean_name, "count": len(added)}
+
+
+@app.get("/api/agents/{name}/console")
+def get_agent_console(name: str):
+    clean_name = name.strip()
+    return {"agent": clean_name, "lines": hub.get_console(clean_name)}
 
 
 @app.post("/api/agents/{name}/quota")

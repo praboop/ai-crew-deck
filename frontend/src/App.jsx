@@ -8,6 +8,7 @@ import {
   deleteDirectMessage,
   deleteResource,
   fetchActivity,
+  fetchAgentConsole,
   fetchBoard,
   fetchMetrics,
   fetchResources,
@@ -1323,7 +1324,7 @@ function WorktreeModal({ milestone, onClose, onSaved }) {
   );
 }
 
-function AgentProfileModal({ agent, onClose, onSaved, onRemoved, onMessage }) {
+function AgentProfileModal({ agent, onClose, onSaved, onRemoved, onMessage, onOpenConsole }) {
   const [model, setModel] = useState(agent.model || "");
   const [tier, setTier] = useState(agent.tier || "");
   const [capabilities, setCapabilities] = useState((agent.capabilities || []).join(", "));
@@ -1443,6 +1444,20 @@ function AgentProfileModal({ agent, onClose, onSaved, onRemoved, onMessage }) {
         <div className="modal-header">
           <h2>Agent Profile: {agent.name}</h2>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {onOpenConsole && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "3px 9px", fontSize: 11.5, fontFamily: "var(--mono)" }}
+                onClick={() => {
+                  onClose();
+                  onOpenConsole(agent.name);
+                }}
+                title={`Open live console for ${agent.name}`}
+              >
+                &gt;_ Console
+              </button>
+            )}
             {onMessage && (
               <button
                 type="button"
@@ -2373,6 +2388,7 @@ function AgentStrip({
   onEditAgent,
   onTogglePause,
   onMessageAgent,
+  onOpenConsole,
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -2428,6 +2444,18 @@ function AgentStrip({
           <button
             type="button"
             className="icon-btn"
+            style={{ padding: "3px 6px", fontSize: 11, fontFamily: "var(--mono)" }}
+            title={`Open live console for ${a.name}`}
+            onClick={() => {
+              setOpen(false);
+              onOpenConsole(a.name);
+            }}
+          >
+            &gt;_
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
             style={{ padding: "3px 6px", fontSize: 11 }}
             title={`Send direct message to ${a.name}`}
             onClick={() => {
@@ -2473,6 +2501,16 @@ function AgentStrip({
               {a.paused && <span className="agent-chip-flag paused">paused</span>}
               {qStatus !== "ok" && <span className={`agent-chip-flag ${qStatus}`}>{qStatus}</span>}
               {!a.rules_up_to_date && <span className="agent-sync stale" title="Rules update pending">↻</span>}
+            </button>
+            <button
+              type="button"
+              className="agent-dm-btn"
+              onClick={() => onOpenConsole(a.name)}
+              title={`Open live console for ${a.name}`}
+              aria-label={`Console for ${a.name}`}
+              style={{ fontFamily: "var(--mono)", fontSize: 10.5 }}
+            >
+              &gt;_
             </button>
             <button
               type="button"
@@ -3931,6 +3969,64 @@ function DagModal({ milestone, tasks, onClose, onSelectTask }) {
   );
 }
 
+function ConsoleDrawer({ agentName, agent, lines, nowMs, onClose, onClearLocal }) {
+  const [followTail, setFollowTail] = useState(true);
+  const preRef = useRef(null);
+  const presence = agent ? getAgentPresence(agent, nowMs) : { status: "offline", label: "Offline" };
+
+  useEffect(() => {
+    if (followTail && preRef.current) {
+      preRef.current.scrollTop = preRef.current.scrollHeight;
+    }
+  }, [followTail, lines.length]);
+
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <div className="drawer-panel" style={{ width: "min(760px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-header">
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span className={`agent-presence-dot ${presence.status}`} title={presence.label} />
+            <h2 style={{ fontFamily: "var(--mono)", fontSize: 14 }}>&gt;_ {agentName}</h2>
+            <span className="msg-time">{lines.length} line{lines.length === 1 ? "" : "s"}</span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "var(--text-muted)", cursor: "pointer" }}>
+              <input type="checkbox" checked={followTail} onChange={(e) => setFollowTail(e.target.checked)} />
+              <span>Follow tail</span>
+            </label>
+            <button type="button" className="btn" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={onClearLocal}>
+              Clear view
+            </button>
+            <button type="button" className="btn" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={onClose}>
+              Close
+            </button>
+          </div>
+        </div>
+        <pre
+          ref={preRef}
+          className="live-output-pre"
+          style={{
+            flex: 1,
+            margin: 0,
+            maxHeight: "none",
+            borderRadius: 0,
+            border: "none",
+            padding: "12px 14px",
+            fontSize: 11.5,
+            lineHeight: 1.45,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+          }}
+        >
+          {lines.length
+            ? lines.join("\n")
+            : `No console output captured for '${agentName}' yet.\nOutput streams automatically when launched via agent_runner.py (ANSI cleaned, lines capped at 2,000 chars, latest 400 lines kept in memory).`}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const initialPrefs = useMemo(() => loadUiPrefs(), []);
   const [board, setBoard] = useState({ milestones: [], counts: { ...EMPTY_COUNTS } });
@@ -3943,6 +4039,8 @@ export default function App() {
   const [agents, setAgents] = useState([]);
   const [resources, setResources] = useState([]);
   const [activityByTask, setActivityByTask] = useState({});
+  const [consoleByAgent, setConsoleByAgent] = useState({});
+  const [consoleAgent, setConsoleAgent] = useState(null);
   const hydratedActivityRef = useRef(new Set());
   const [conn, setConn] = useState("connecting");
 
@@ -4037,6 +4135,18 @@ export default function App() {
     }
   }, []);
 
+  const openAgentConsole = useCallback(async (agentName) => {
+    setConsoleAgent(agentName);
+    try {
+      const data = await fetchAgentConsole(agentName);
+      if (Array.isArray(data.lines)) {
+        setConsoleByAgent((prev) => ({ ...prev, [agentName]: data.lines.slice(-400) }));
+      }
+    } catch {
+      // Ignore transient fetch errors; SSE will continue updating.
+    }
+  }, []);
+
   useEffect(() => {
     const unsubscribe = subscribeEvents(
       {
@@ -4063,6 +4173,13 @@ export default function App() {
           setActivityByTask((prev) => {
             const existing = prev[task_id] || [];
             return { ...prev, [task_id]: [...existing, ...lines].slice(-200) };
+          });
+        },
+        agent_console: ({ agent, lines }) => {
+          if (!agent || !lines?.length) return;
+          setConsoleByAgent((prev) => {
+            const existing = prev[agent] || [];
+            return { ...prev, [agent]: [...existing, ...lines].slice(-400) };
           });
         },
         message_created: ({ task, message }) => {
@@ -4668,6 +4785,7 @@ export default function App() {
           setInboxInitTab("direct");
           setShowInbox(true);
         }}
+        onOpenConsole={openAgentConsole}
       />
 
       {error && <div className="error-banner" style={{ margin: "6px 12px 0", flexShrink: 0 }}>{error}</div>}
@@ -4924,6 +5042,17 @@ export default function App() {
         </div>
       )}
 
+      {consoleAgent && (
+        <ConsoleDrawer
+          agentName={consoleAgent}
+          agent={agents.find((a) => a.name === consoleAgent) || null}
+          lines={consoleByAgent[consoleAgent] || []}
+          nowMs={nowMs}
+          onClose={() => setConsoleAgent(null)}
+          onClearLocal={() => setConsoleByAgent((prev) => ({ ...prev, [consoleAgent]: [] }))}
+        />
+      )}
+
       {showInbox && (
         <InboxDrawer
           initialTab={inboxInitTab}
@@ -5024,6 +5153,7 @@ export default function App() {
             setInboxInitTab("direct");
             setShowInbox(true);
           }}
+          onOpenConsole={openAgentConsole}
           onSaved={(updated) => {
             setAgents((prev) => prev.map((a) => (a.name === updated.name ? updated : a)));
             setEditingAgent((cur) => (cur && cur.name === updated.name ? updated : cur));

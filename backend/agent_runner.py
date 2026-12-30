@@ -184,10 +184,16 @@ _TEXT_RETRY_ISO_RE = re.compile(
 _NON_RETRYABLE_RE = re.compile(r'"retryable"\s*:\s*false', re.IGNORECASE)
 
 
+_console_streamer: "_ActivityStreamer | None" = None
+
+
 def log(level: str, message: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    formatted = f"{ts} [{level}] {message}"
     stream = sys.stderr if level == "ERROR" else sys.stdout
-    print(f"{ts} [{level}] {message}", file=stream, flush=True)
+    print(formatted, file=stream, flush=True)
+    if _console_streamer is not None:
+        _console_streamer.push(formatted)
 
 
 def _extract_model_from_cmd(cmd_template: str) -> str:
@@ -754,8 +760,9 @@ def _substitute_cmd(
 class _ActivityStreamer:
     """Batches stdout/stderr lines and posts them to /api/tasks/{id}/activity without blocking."""
 
-    def __init__(self, api_base: str, task_id: int) -> None:
-        self._url = f"{api_base}/api/tasks/{task_id}/activity"
+    def __init__(self, api_base: str, task_id: int, *, url: str | None = None, flush_interval: float = 0.6) -> None:
+        self._url = url or f"{api_base}/api/tasks/{task_id}/activity"
+        self._flush_interval = flush_interval
         self._lock = threading.Lock()
         self._pending: list[str] = []
         self._stop = threading.Event()
@@ -783,7 +790,7 @@ class _ActivityStreamer:
         with httpx.Client(trust_env=False) as c:
             while not self._stop.is_set():
                 self._flush(c)
-                self._stop.wait(0.6)
+                self._stop.wait(self._flush_interval)
             # Drain remaining lines cleanly
             for _ in range(5):
                 with self._lock:
@@ -904,6 +911,8 @@ def invoke_worker_cli(
                 recent_lines.append(line.rstrip("\r\n"))
                 if streamer is not None:
                     streamer.push(line)
+                if _console_streamer is not None:
+                    _console_streamer.push(line)
 
             rc = proc.wait()
         finally:
@@ -1807,13 +1816,24 @@ def main() -> int:
             )
             return 1
 
+    global _console_streamer
     presence: _PresenceStream | None = None
     if not args.dry_run:
         presence = _PresenceStream(api_base, args.agent)
         presence.start()
+        _console_streamer = _ActivityStreamer(
+            api_base,
+            0,
+            url=f"{api_base}/api/agents/{urllib.parse.quote(args.agent, safe='')}/console",
+            flush_interval=0.4,
+        )
+        _console_streamer.start()
     try:
         return _run_main_loop(args, api_base, workspace, wait_sec, model_default)
     finally:
+        if _console_streamer is not None:
+            _console_streamer.stop()
+            _console_streamer = None
         if presence is not None:
             presence.stop()
         if lock is not None:

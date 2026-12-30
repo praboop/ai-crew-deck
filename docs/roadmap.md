@@ -38,8 +38,8 @@ Tracked enhancements for future releases. Completed features are documented in [
     - Because all state, backlog, diffs, and history live in SQLite and git, every rotated session picks up cleanly via `register_agent` + `get_board()`.
   - Deterministic Python handles watching, counting `N`, cooldowns, and restarts with **zero idle tokens**.
 
-### 4. Per-Agent Live Console (`>_`) (`v0.6.x` — High Value)
-- **Status:** Planned
+### 4. Per-Agent Live Console (`>_`) (`v0.6.x` — Shipped)
+- **Status:** Completed — see [AGENTS.md §6](../AGENTS.md#6-persistent-cli-runner-backendagent_runnerpy).
 - **Problem:** Existing `Live Output` (`POST /api/tasks/{id}/activity`, 200-line ring buffer) only captures output tied to a single task. Background runner events (startup, reconnects, quota `ping → pong` probes, pause/resume) and future headless `--role supervisor` sessions have no console view in the browser deck.
 - **Proposed Design:**
   - Add `POST/GET /api/agents/{name}/console` backed by an in-memory ring buffer in `EventHub` (zero DB bloat, SSE live updates).
