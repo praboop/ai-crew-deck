@@ -470,6 +470,24 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS runner_configs (
+                agent_name TEXT PRIMARY KEY,
+                role TEXT NOT NULL CHECK(role IN ('supervisor','worker')) DEFAULT 'worker',
+                workspace TEXT NOT NULL DEFAULT '',
+                cmd TEXT NOT NULL DEFAULT '',
+                cmd_timeout INTEGER NOT NULL DEFAULT 600,
+                rotate_every INTEGER NOT NULL DEFAULT 3,
+                milestone INTEGER NOT NULL DEFAULT 0,
+                copy_files TEXT NOT NULL DEFAULT '',
+                no_worktrees INTEGER NOT NULL DEFAULT 0,
+                auto_start INTEGER NOT NULL DEFAULT 0,
+                model TEXT NOT NULL DEFAULT '',
+                tier TEXT NOT NULL DEFAULT '',
+                capabilities TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS resources (
                 name TEXT PRIMARY KEY,
                 kind TEXT NOT NULL CHECK(kind IN ('lease','port_pool')) DEFAULT 'lease',
@@ -2945,6 +2963,7 @@ def get_board() -> dict[str, Any]:
             "settings": settings,
             "agents": agents,
             "resources": resources,
+            "runner_configs": _list_runner_configs_conn(conn),
         }
 
 
@@ -3696,3 +3715,110 @@ def get_task_leases(task_id: int) -> list[dict[str, Any]]:
             (task_id,),
         ).fetchall()
         return [_hydrate_lease(r) for r in rows]
+
+
+# ---------- Managed Runner Launch Configs ----------
+
+def _hydrate_runner_config(row: sqlite3.Row) -> dict[str, Any]:
+    d = _row_to_dict(row)
+    d["no_worktrees"] = bool(d.get("no_worktrees", 0))
+    d["auto_start"] = bool(d.get("auto_start", 0))
+    return d
+
+
+def _list_runner_configs_conn(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM runner_configs ORDER BY role ASC, agent_name ASC").fetchall()
+    return [_hydrate_runner_config(r) for r in rows]
+
+
+def list_runner_configs() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        return _list_runner_configs_conn(conn)
+
+
+def get_runner_config(agent_name: str) -> dict[str, Any] | None:
+    clean = (agent_name or "").strip()
+    if not clean:
+        return None
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM runner_configs WHERE agent_name = ?", (clean,)).fetchone()
+        return _hydrate_runner_config(row) if row else None
+
+
+def upsert_runner_config(
+    agent_name: str,
+    *,
+    role: str = "worker",
+    workspace: str = "",
+    cmd: str = "",
+    cmd_timeout: int = 600,
+    rotate_every: int = 3,
+    milestone: int = 0,
+    copy_files: str = "",
+    no_worktrees: bool = False,
+    auto_start: bool = False,
+    model: str = "",
+    tier: str = "",
+    capabilities: str = "",
+    notes: str = "",
+) -> dict[str, Any]:
+    clean_name = (agent_name or "").strip()
+    if not clean_name:
+        raise ValueError("agent_name is required.")
+    clean_role = (role or "worker").strip().lower()
+    if clean_role not in VALID_ROLES:
+        raise ValueError("role must be 'supervisor' or 'worker'.")
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO runner_configs (
+                agent_name, role, workspace, cmd, cmd_timeout, rotate_every,
+                milestone, copy_files, no_worktrees, auto_start,
+                model, tier, capabilities, notes, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(agent_name) DO UPDATE SET
+                role = excluded.role,
+                workspace = excluded.workspace,
+                cmd = excluded.cmd,
+                cmd_timeout = excluded.cmd_timeout,
+                rotate_every = excluded.rotate_every,
+                milestone = excluded.milestone,
+                copy_files = excluded.copy_files,
+                no_worktrees = excluded.no_worktrees,
+                auto_start = excluded.auto_start,
+                model = excluded.model,
+                tier = excluded.tier,
+                capabilities = excluded.capabilities,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                clean_name,
+                clean_role,
+                (workspace or "").strip(),
+                (cmd or "").strip(),
+                max(0, int(cmd_timeout or 0)),
+                max(0, int(rotate_every or 0)),
+                max(0, int(milestone or 0)),
+                (copy_files or "").strip(),
+                1 if no_worktrees else 0,
+                1 if auto_start else 0,
+                (model or "").strip(),
+                (tier or "").strip(),
+                (capabilities or "").strip(),
+                (notes or "").strip(),
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM runner_configs WHERE agent_name = ?", (clean_name,)).fetchone()
+        assert row is not None
+        return _hydrate_runner_config(row)
+
+
+def delete_runner_config(agent_name: str) -> bool:
+    clean = (agent_name or "").strip()
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM runner_configs WHERE agent_name = ?", (clean,))
+        return cur.rowcount > 0

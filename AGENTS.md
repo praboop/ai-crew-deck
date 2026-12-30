@@ -97,6 +97,13 @@
 - **Duration Badges & Sequence Diagram:** Collapsed/rail cards show elapsed/total **work duration** badges (live ticking while active; prefers first worker message). Clicking **`Flow`** opens `SequenceModal`: offline inline SVG sequence diagram with self-loop activity blocks (`Queued`, `Executing`, `Reviewing`, `Fixing`, `Answering`, `On Hold`), live trailing loop, `Time by agent` bar, `Work` / `Wait` / `Total` pills, message preview on click, and `Copy PlantUML`.
 - `.seq-modal` uses `max-height: 90vh` flex column with `.seq-scroll` scrolling both axes so long tasks stay usable.
 
+### 15. Managed Crew Launcher (`runner_configs`)
+- **Files:** `backend/db.py`, `backend/main.py`, `frontend/src/App.jsx` (`AgentProfileModal`, top-bar `Start/Stop Crew`), `frontend/src/api.js`
+- **Behavior:** Stores optional launch configs per agent (`agent_name`, `role`, `workspace`, `cmd`, `cmd_timeout`, `rotate_every`, `milestone`, `copy_files`, `no_worktrees`, `auto_start`, plus profile defaults) in SQLite `runner_configs` (zero vendor hardcoding). `_ManagedRunnerManager` spawns `sys.executable -X utf8 -u backend/agent_runner.py ...` with `CREATE_NEW_PROCESS_GROUP` on Windows, forwards stderr/exit notices into `EventHub` console buffer (`>_`), stops gracefully (`terminate` → `taskkill /F /T` fallback) on `stop` / `lifespan` shutdown, and auto-starts `auto_start=true` runners after a `1.5s` boot delay. `_SingleInstanceLock` prevents duplicating manually launched runners.
+- **Endpoints:** `GET /api/runners`, `PUT /api/agents/{name}/runner`, `DELETE /api/agents/{name}/runner`, `POST /api/agents/{name}/runner/start`, `POST /api/agents/{name}/runner/stop`, `POST /api/runners/start-all`, `POST /api/runners/stop-all`. SSE event: `runners_updated`.
+- **UI:** Collapsible **Runner Launch Config** panel in `AgentProfileModal` (`Save Launch Config`, `▶ Start` / `■ Stop`, live PID) and top-bar **`▶ Start Crew` / `■ Stop Crew`** button (visible when 1+ configs exist).
+- **Security note:** Spawning arbitrary configured CLI commands is intended strictly for single-operator `127.0.0.1` localhost use.
+
 ### 14. DAG Task Dependencies (`blocked_by`)
 - **Files:** `backend/db.py`, `backend/main.py`, `backend/mcp_server.py`, `backend/default_rules/supervisor.md`, `frontend/src/App.jsx`
 - **Behavior:** `task_dependencies(task_id, blocked_by_task_id)` stores explicit upstream edges with DFS cycle detection (`_would_create_cycle_conn`) on `create_task` / `update_task`. Every hydrated task exposes `blocked_by`, `blocked_by_numbers`, `blocks`, `blocks_numbers`, `unmet_blockers`, `is_blocked`, and `is_ready`.

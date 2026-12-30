@@ -46,6 +46,7 @@ Running multiple AI agents by hand quickly breaks down in practice:
 - **Attention Bell & Direct Messages** — Get instant badge counts, browser-tab alerts, and toast notifications whenever an agent needs you, jump straight to the message to reply, or send direct notes to any agent outside task threads. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **About & Selective Maintenance Reset** — Clear only what you choose (tasks, direct messages, agents, rules, or settings) from the `⚙` maintenance modal, with smart warnings when tasks are unfinished or milestone docs haven't been synced yet. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **Duration Badges & Flow Diagrams** — View active/total durations on every task and open an interactive sequence diagram (with PlantUML export) to inspect turn timing and bottlenecks. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **Managed Crew Launcher (`Start Crew`)** — Save each agent's runner command once inside the UI (or API), then start/stop your entire crew (including rotating supervisors) with one click or auto-start on boot, watching everything in the browser's `>_` live console. → [AGENTS.md §15](AGENTS.md#15-managed-crew-launcher-runner_configs)
 - **DAG Task Dependencies (`blocked_by`)** — Declare upstream task dependencies so parallel workers only run unblocked work; the board surfaces newly unblocked tasks on approval (with optional auto-activation) and blocks cycles or out-of-order claims. → [AGENTS.md §14](AGENTS.md#14-dag-task-dependencies-blocked_by)
 - **Resource Leases & Port Pools** — Define shared exclusive locks (SDKs, devices, compilers) and unique port pools for parallel worktrees; tasks wait silently until resources are free, ports are injected automatically, crashed owners auto-release in seconds, and hung commands can be stopped with `--cmd-timeout`. → [AGENTS.md §13](AGENTS.md#13-generalized-resource-leases--port-pools-v050)
 - **Standard MCP Integration** — Connect any MCP-compatible supervisor or worker through a single shared server exposing all board, quota, review, worktree, and resource tools. → [AGENTS.md §12](AGENTS.md#12-mcp-server-backendmcp_serverpy)
@@ -242,6 +243,10 @@ copilot mcp add ai-crew-deck `
 | `GET` | `/api/inbox` | Read/long-poll agent inbox (`?agent=supervisor&since_id=0&wait=60`, includes unread `direct_messages`) |
 | `GET` / `POST` | `/api/messages/direct` | List or send out-of-band `human ↔ agent` direct messages |
 | `POST` | `/api/messages/direct/read` | Mark direct messages as read (`ids` or `to_agent`) |
+| `GET` | `/api/runners` | List saved runner launch configs and live managed PIDs |
+| `PUT` / `DELETE` | `/api/agents/{name}/runner` | Save or delete a managed runner launch config |
+| `POST` | `/api/agents/{name}/runner/start` · `/stop` | Start or stop one managed runner |
+| `POST` | `/api/runners/start-all` · `/stop-all` | Start or stop all configured managed runners |
 | `POST` / `GET` | `/api/agents/{name}/console` | Append/read ephemeral per-agent live console (400-line ring, ANSI cleaned) |
 | `GET` / `PUT` / `DELETE` | `/api/resources` · `/api/resources/{name}` | List, create/update, or delete exclusive leases & port pools |
 | `POST` | `/api/resources/{name}/acquire` · `/release` · `/heartbeat` | Acquire/renew, release (or force-release), or heartbeat a resource lease |

@@ -12,6 +12,7 @@ import {
   fetchBoard,
   fetchMetrics,
   fetchResources,
+  fetchRunners,
   fetchWorktrees,
   markDirectMessagesRead,
   postMessage,
@@ -25,9 +26,14 @@ import {
   saveAgentProfile,
   saveResource,
   saveRule,
+  saveRunnerConfig,
   saveSettings,
   sendDirectMessage,
   setAgentPaused,
+  startAllRunners,
+  startRunner,
+  stopAllRunners,
+  stopRunner,
   subscribeEvents,
   updateAgentQuota,
   updateMilestoneWorktree,
@@ -1324,7 +1330,17 @@ function WorktreeModal({ milestone, onClose, onSaved }) {
   );
 }
 
-function AgentProfileModal({ agent, onClose, onSaved, onRemoved, onMessage, onOpenConsole }) {
+function AgentProfileModal({
+  agent,
+  runnerConfig,
+  runnerStatus,
+  onClose,
+  onSaved,
+  onRemoved,
+  onMessage,
+  onOpenConsole,
+  onRunnersChanged,
+}) {
   const [model, setModel] = useState(agent.model || "");
   const [tier, setTier] = useState(agent.tier || "");
   const [capabilities, setCapabilities] = useState((agent.capabilities || []).join(", "));
@@ -1338,6 +1354,68 @@ function AgentProfileModal({ agent, onClose, onSaved, onRemoved, onMessage, onOp
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [runnerOpen, setRunnerOpen] = useState(() => !!(runnerConfig?.cmd || runnerConfig?.workspace));
+  const [rcForm, setRcForm] = useState(() => ({
+    workspace: runnerConfig?.workspace || "",
+    cmd: runnerConfig?.cmd || "",
+    cmd_timeout: runnerConfig?.cmd_timeout ?? 600,
+    rotate_every: runnerConfig?.rotate_every ?? 3,
+    milestone: runnerConfig?.milestone ?? 0,
+    copy_files: runnerConfig?.copy_files || "",
+    no_worktrees: !!runnerConfig?.no_worktrees,
+    auto_start: !!runnerConfig?.auto_start,
+  }));
+  const [rcNotice, setRcNotice] = useState("");
+  const [rcBusy, setRcBusy] = useState(false);
+
+  async function handleSaveRunner() {
+    setRcBusy(true);
+    setError("");
+    setRcNotice("");
+    try {
+      await saveRunnerConfig(agent.name, {
+        role: agent.role,
+        workspace: rcForm.workspace.trim(),
+        cmd: rcForm.cmd.trim(),
+        cmd_timeout: Number(rcForm.cmd_timeout) || 0,
+        rotate_every: Number(rcForm.rotate_every) || 0,
+        milestone: Number(rcForm.milestone) || 0,
+        copy_files: rcForm.copy_files.trim(),
+        no_worktrees: !!rcForm.no_worktrees,
+        auto_start: !!rcForm.auto_start,
+        model,
+        tier,
+        capabilities,
+        notes,
+      });
+      if (onRunnersChanged) await onRunnersChanged();
+      setRcNotice("Runner config saved.");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRcBusy(false);
+    }
+  }
+
+  async function handleStartStopRunner() {
+    setRcBusy(true);
+    setError("");
+    setRcNotice("");
+    try {
+      if (runnerStatus?.running) {
+        await stopRunner(agent.name);
+        setRcNotice("Stop signal sent.");
+      } else {
+        const res = await startRunner(agent.name);
+        setRcNotice(`Started (pid=${res.status?.pid || "?"}).`);
+      }
+      if (onRunnersChanged) await onRunnersChanged();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRcBusy(false);
+    }
+  }
 
   async function handleSaveQuota() {
     setSaving(true);
@@ -1604,6 +1682,94 @@ function AgentProfileModal({ agent, onClose, onSaved, onRemoved, onMessage, onOp
               Save Quota
             </button>
           </div>
+        </div>
+
+        <div className="quota-section" style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="detail-collapsible-btn"
+            style={{ width: "100%", marginBottom: runnerOpen ? 8 : 0 }}
+            onClick={() => setRunnerOpen((v) => !v)}
+          >
+            <span>{runnerOpen ? "▾" : "▸"} Runner Launch Config (Managed by Board)</span>
+            <span className="msg-time">
+              {runnerStatus?.running ? `running · pid ${runnerStatus.pid}` : runnerConfig?.cmd ? "stopped" : "not set"}
+            </span>
+          </button>
+          {runnerOpen && (
+            <>
+              <div className="form-field">
+                <label>Workspace Path</label>
+                <input
+                  type="text"
+                  value={rcForm.workspace}
+                  onChange={(e) => setRcForm({ ...rcForm, workspace: e.target.value })}
+                  placeholder="c:\path\to\project"
+                />
+              </div>
+              <div className="form-field">
+                <label>CLI Command Template</label>
+                <input
+                  type="text"
+                  value={rcForm.cmd}
+                  onChange={(e) => setRcForm({ ...rcForm, cmd: e.target.value })}
+                  placeholder='my-cli -p {prompt} --dir {workspace}'
+                  style={{ fontFamily: "var(--mono)", fontSize: 11.5 }}
+                />
+              </div>
+              <div className="form-grid">
+                <div className="form-field">
+                  <label>Cmd Timeout (sec, 0=none)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={rcForm.cmd_timeout}
+                    onChange={(e) => setRcForm({ ...rcForm, cmd_timeout: e.target.value })}
+                  />
+                </div>
+                {agent.role === "supervisor" ? (
+                  <div className="form-field">
+                    <label>Rotate Every (approvals)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={rcForm.rotate_every}
+                      onChange={(e) => setRcForm({ ...rcForm, rotate_every: e.target.value })}
+                    />
+                  </div>
+                ) : (
+                  <div className="form-field">
+                    <label>Copy Ignored Files</label>
+                    <input
+                      type="text"
+                      value={rcForm.copy_files}
+                      onChange={(e) => setRcForm({ ...rcForm, copy_files: e.target.value })}
+                      placeholder=".env,local.properties"
+                    />
+                  </div>
+                )}
+              </div>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, margin: "4px 0 8px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={rcForm.auto_start}
+                  onChange={(e) => setRcForm({ ...rcForm, auto_start: e.target.checked })}
+                />
+                <span>Auto-start when AICrewDeck backend boots</span>
+              </label>
+              <div className="quota-actions">
+                {rcNotice && <span className="rules-status" style={{ marginRight: "auto" }}>{rcNotice}</span>}
+                {(runnerConfig?.cmd || runnerStatus?.running) && (
+                  <button type="button" className="btn" onClick={handleStartStopRunner} disabled={rcBusy}>
+                    {runnerStatus?.running ? "■ Stop" : "▶ Start"}
+                  </button>
+                )}
+                <button type="button" className="btn" onClick={handleSaveRunner} disabled={rcBusy}>
+                  Save Launch Config
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="modal-actions">
@@ -4038,6 +4204,8 @@ export default function App() {
   const [settings, setSettings] = useState({ max_review_rounds: 5, board_paused: false });
   const [agents, setAgents] = useState([]);
   const [resources, setResources] = useState([]);
+  const [runnerConfigs, setRunnerConfigs] = useState([]);
+  const [runnerStatuses, setRunnerStatuses] = useState({});
   const [activityByTask, setActivityByTask] = useState({});
   const [consoleByAgent, setConsoleByAgent] = useState({});
   const [consoleAgent, setConsoleAgent] = useState(null);
@@ -4113,6 +4281,14 @@ export default function App() {
       if (data.settings) setSettings(data.settings);
       if (data.agents) setAgents(data.agents);
       if (data.resources) setResources(data.resources);
+      if (data.runner_configs) setRunnerConfigs(data.runner_configs);
+      try {
+        const rn = await fetchRunners();
+        if (rn.runners) setRunnerConfigs(rn.runners);
+        if (rn.statuses) setRunnerStatuses(rn.statuses);
+      } catch {
+        // Ignore if runners endpoint is briefly unavailable.
+      }
       setError("");
     } catch (err) {
       setError(err.message);
@@ -4277,6 +4453,10 @@ export default function App() {
         },
         resources_updated: ({ resources: nextResources }) => {
           if (Array.isArray(nextResources)) setResources(nextResources);
+        },
+        runners_updated: (payload) => {
+          if (Array.isArray(payload?.runners)) setRunnerConfigs(payload.runners);
+          if (payload?.statuses) setRunnerStatuses(payload.statuses);
         },
         board_reset: () => {
           hydratedActivityRef.current.clear();
@@ -4712,6 +4892,29 @@ export default function App() {
             🔔
             {attentionItems.length > 0 && <span className="bell-count">{attentionItems.length}</span>}
           </button>
+          {runnerConfigs.length > 0 && (() => {
+            const anyRunning = Object.values(runnerStatuses).some((s) => s?.running);
+            return (
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  try {
+                    if (anyRunning) await stopAllRunners();
+                    else await startAllRunners();
+                    const rn = await fetchRunners();
+                    if (rn.runners) setRunnerConfigs(rn.runners);
+                    if (rn.statuses) setRunnerStatuses(rn.statuses);
+                  } catch (err) {
+                    setError(err.message);
+                  }
+                }}
+                title={anyRunning ? "Stop all board-managed runners" : "Start all configured runners"}
+              >
+                {anyRunning ? "■ Stop Crew" : "▶ Start Crew"}
+              </button>
+            );
+          })()}
           <button
             type="button"
             className={`btn ${settings.board_paused ? "btn-paused" : ""}`}
@@ -5147,7 +5350,14 @@ export default function App() {
       {editingAgent && (
         <AgentProfileModal
           agent={editingAgent}
+          runnerConfig={runnerConfigs.find((rc) => rc.agent_name === editingAgent.name) || null}
+          runnerStatus={runnerStatuses[editingAgent.name] || null}
           onClose={() => setEditingAgent(null)}
+          onRunnersChanged={async () => {
+            const rn = await fetchRunners();
+            if (rn.runners) setRunnerConfigs(rn.runners);
+            if (rn.statuses) setRunnerStatuses(rn.statuses);
+          }}
           onMessage={(name) => {
             setInboxRecipient(name);
             setInboxInitTab("direct");

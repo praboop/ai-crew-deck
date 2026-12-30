@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -41,13 +45,172 @@ RoleType = Literal["supervisor", "worker"]
 RuleScopeType = Literal["shared", "supervisor", "worker"]
 
 
+RUNNER_SCRIPT = Path(__file__).resolve().parent / "agent_runner.py"
+
+
+class _ManagedRunnerManager:
+    """Spawns, tracks, and cleanly shuts down local agent_runner.py subprocesses."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._last_rc: dict[str, int] = {}
+
+    def _is_alive(self, proc: subprocess.Popen[str] | None) -> bool:
+        return proc is not None and proc.poll() is None
+
+    def status_for(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            proc = self._procs.get(name)
+            alive = self._is_alive(proc)
+            if proc is not None and not alive:
+                self._last_rc[name] = proc.returncode if proc.returncode is not None else -1
+            return {
+                "running": alive,
+                "pid": proc.pid if alive and proc else None,
+                "managed": proc is not None,
+                "returncode": None if alive else self._last_rc.get(name),
+            }
+
+    def status_map(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            names = set(self._procs.keys()) | set(self._last_rc.keys())
+        return {n: self.status_for(n) for n in names}
+
+    def start(self, config: dict[str, Any], *, api_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
+        name = config["agent_name"]
+        workspace = (config.get("workspace") or "").strip()
+        cmd_tpl = (config.get("cmd") or "").strip()
+        if not workspace or not cmd_tpl:
+            raise ValueError(f"Runner '{name}' requires both 'workspace' and 'cmd' to start.")
+
+        with self._lock:
+            existing = self._procs.get(name)
+            if self._is_alive(existing):
+                raise RuntimeError(f"Runner '{name}' is already running (pid={existing.pid}).")
+
+            cli = [
+                sys.executable, "-X", "utf8", "-u", str(RUNNER_SCRIPT),
+                "--role", config.get("role", "worker"),
+                "--agent", name,
+                "--workspace", workspace,
+                "--api", api_url.rstrip("/"),
+                "--cmd", cmd_tpl,
+            ]
+            if config.get("cmd_timeout"):
+                cli.extend(["--cmd-timeout", str(int(config["cmd_timeout"]))])
+            if config.get("role") == "supervisor" and config.get("rotate_every") is not None:
+                cli.extend(["--rotate-every", str(int(config["rotate_every"]))])
+            if config.get("milestone"):
+                cli.extend(["--milestone", str(int(config["milestone"]))])
+            if config.get("copy_files"):
+                cli.extend(["--copy-files", str(config["copy_files"])])
+            if config.get("no_worktrees"):
+                cli.append("--no-worktrees")
+            if config.get("model"):
+                cli.extend(["--model", str(config["model"])])
+            if config.get("tier"):
+                cli.extend(["--tier", str(config["tier"])])
+            if config.get("capabilities"):
+                cli.extend(["--capabilities", str(config["capabilities"])])
+            if config.get("notes"):
+                cli.extend(["--notes", str(config["notes"])])
+
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            proc = subprocess.Popen(
+                cli,
+                cwd=workspace if Path(workspace).exists() else str(Path(__file__).resolve().parent),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+            self._procs[name] = proc
+            self._last_rc.pop(name, None)
+
+        lines = hub.append_console(name, [f"[board] Started managed runner '{name}' (pid={proc.pid}, role={config.get('role', 'worker')})."])
+        if lines:
+            hub.broadcast("agent_console", {"agent": name, "lines": lines})
+
+        def _watch(target_name: str, p: subprocess.Popen[str]) -> None:
+            if p.stderr is not None:
+                for line in p.stderr:
+                    txt = line.rstrip("\r\n")
+                    if txt:
+                        added = hub.append_console(target_name, [txt])
+                        if added:
+                            hub.broadcast("agent_console", {"agent": target_name, "lines": added})
+            rc = p.wait()
+            with self._lock:
+                self._last_rc[target_name] = rc
+            added = hub.append_console(target_name, [f"[board] Managed runner '{target_name}' exited (rc={rc})."])
+            if added:
+                hub.broadcast("agent_console", {"agent": target_name, "lines": added})
+            hub.broadcast("runners_updated", {"statuses": self.status_map()})
+
+        threading.Thread(target=_watch, args=(name, proc), daemon=True).start()
+        return self.status_for(name)
+
+    def stop(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            proc = self._procs.get(name)
+        if not self._is_alive(proc):
+            return self.status_for(name)
+        assert proc is not None
+        try:
+            proc.terminate()
+            proc.wait(timeout=4.0)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            else:
+                proc.kill()
+        except Exception:
+            pass
+        return self.status_for(name)
+
+    def stop_all(self) -> None:
+        with self._lock:
+            names = [n for n, p in self._procs.items() if self._is_alive(p)]
+        for n in names:
+            self.stop(n)
+
+
+runner_manager = _ManagedRunnerManager()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     hub.shutting_down = False
     db.init_db()
+    auto_stop = threading.Event()
+
+    def _auto_start_runners() -> None:
+        if auto_stop.wait(1.5):
+            return
+        for cfg in db.list_runner_configs():
+            if auto_stop.is_set() or hub.shutting_down:
+                break
+            if cfg.get("auto_start") and cfg.get("workspace") and cfg.get("cmd"):
+                try:
+                    runner_manager.start(cfg)
+                except Exception:
+                    pass
+        hub.broadcast("runners_updated", {"statuses": runner_manager.status_map()})
+
+    threading.Thread(target=_auto_start_runners, daemon=True).start()
     try:
         yield
     finally:
+        auto_stop.set()
+        runner_manager.stop_all()
         hub.begin_shutdown()
 
 
@@ -153,6 +316,22 @@ class ResourceHeartbeatRequest(BaseModel):
     agent: str = Field(..., min_length=1)
     task_id: int | None = Field(None, ge=1)
     ttl_seconds: int | None = Field(None, ge=0, le=86400)
+
+
+class RunnerConfigRequest(BaseModel):
+    role: RoleType = "worker"
+    workspace: str = ""
+    cmd: str = ""
+    cmd_timeout: int = Field(600, ge=0, le=86400)
+    rotate_every: int = Field(3, ge=0, le=100)
+    milestone: int = Field(0, ge=0)
+    copy_files: str = ""
+    no_worktrees: bool = False
+    auto_start: bool = False
+    model: str = ""
+    tier: str = ""
+    capabilities: str = ""
+    notes: str = ""
 
 
 class ActivateTaskRequest(BaseModel):
@@ -712,6 +891,104 @@ def post_agent_console(name: str, payload: ActivityPostRequest):
 def get_agent_console(name: str):
     clean_name = name.strip()
     return {"agent": clean_name, "lines": hub.get_console(clean_name)}
+
+
+# ---------- Managed Runner Launcher ----------
+
+def _runners_payload() -> dict[str, Any]:
+    configs = db.list_runner_configs()
+    statuses = runner_manager.status_map()
+    for cfg in configs:
+        cfg["status"] = statuses.get(cfg["agent_name"], {"running": False, "pid": None, "managed": False, "returncode": None})
+    return {"runners": configs, "statuses": statuses}
+
+
+@app.get("/api/runners")
+def list_runners():
+    return _runners_payload()
+
+
+@app.put("/api/agents/{name}/runner")
+def upsert_runner_config(name: str, payload: RunnerConfigRequest):
+    try:
+        cfg = db.upsert_runner_config(
+            name,
+            role=payload.role,
+            workspace=payload.workspace,
+            cmd=payload.cmd,
+            cmd_timeout=payload.cmd_timeout,
+            rotate_every=payload.rotate_every,
+            milestone=payload.milestone,
+            copy_files=payload.copy_files,
+            no_worktrees=payload.no_worktrees,
+            auto_start=payload.auto_start,
+            model=payload.model,
+            tier=payload.tier,
+            capabilities=payload.capabilities,
+            notes=payload.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    cfg["status"] = runner_manager.status_for(cfg["agent_name"])
+    hub.broadcast("runners_updated", _runners_payload())
+    return {"runner": cfg}
+
+
+@app.delete("/api/agents/{name}/runner")
+def delete_runner_config(name: str):
+    runner_manager.stop(name)
+    removed = db.delete_runner_config(name)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Runner config '{name}' not found")
+    hub.broadcast("runners_updated", _runners_payload())
+    return {"ok": True, "name": name}
+
+
+@app.post("/api/agents/{name}/runner/start")
+def start_runner(name: str, request: Request):
+    cfg = db.get_runner_config(name)
+    if not cfg:
+        raise HTTPException(status_code=404, detail=f"No runner config saved for '{name}'.")
+    api_url = str(request.base_url).rstrip("/")
+    try:
+        status = runner_manager.start(cfg, api_url=api_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    hub.broadcast("runners_updated", _runners_payload())
+    return {"ok": True, "agent_name": name, "status": status}
+
+
+@app.post("/api/agents/{name}/runner/stop")
+def stop_runner(name: str):
+    status = runner_manager.stop(name)
+    hub.broadcast("runners_updated", _runners_payload())
+    return {"ok": True, "agent_name": name, "status": status}
+
+
+@app.post("/api/runners/start-all")
+def start_all_runners(request: Request, auto_only: bool = Query(False)):
+    api_url = str(request.base_url).rstrip("/")
+    started: list[str] = []
+    skipped: dict[str, str] = {}
+    for cfg in db.list_runner_configs():
+        if auto_only and not cfg.get("auto_start"):
+            continue
+        try:
+            runner_manager.start(cfg, api_url=api_url)
+            started.append(cfg["agent_name"])
+        except Exception as exc:
+            skipped[cfg["agent_name"]] = str(exc)
+    hub.broadcast("runners_updated", _runners_payload())
+    return {"started": started, "skipped": skipped, "statuses": runner_manager.status_map()}
+
+
+@app.post("/api/runners/stop-all")
+def stop_all_runners():
+    runner_manager.stop_all()
+    hub.broadcast("runners_updated", _runners_payload())
+    return {"ok": True, "statuses": runner_manager.status_map()}
 
 
 @app.post("/api/agents/{name}/quota")

@@ -326,6 +326,70 @@ export async function releaseResource(name, payload) {
   return res.json();
 }
 
+export async function fetchRunners() {
+  const res = await fetch("/api/runners");
+  if (!res.ok) throw new Error(`Failed to fetch runners (${res.status})`);
+  return res.json();
+}
+
+export async function saveRunnerConfig(agentName, payload) {
+  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/runner`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to save runner config (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function deleteRunnerConfig(agentName) {
+  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/runner`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to delete runner config (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function startRunner(agentName) {
+  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/runner/start`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to start runner (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function stopRunner(agentName) {
+  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/runner/stop`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to stop runner (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function startAllRunners() {
+  const res = await fetch("/api/runners/start-all", { method: "POST" });
+  if (!res.ok) throw new Error(`Failed to start crew (${res.status})`);
+  return res.json();
+}
+
+export async function stopAllRunners() {
+  const res = await fetch("/api/runners/stop-all", { method: "POST" });
+  if (!res.ok) throw new Error(`Failed to stop crew (${res.status})`);
+  return res.json();
+}
+
 export function subscribeEvents(handlers, onStatusChange) {
   const source = new EventSource("/api/events");
 
@@ -352,6 +416,7 @@ export function subscribeEvents(handlers, onStatusChange) {
     "agent_removed",
     "settings_updated",
     "resources_updated",
+    "runners_updated",
   ];
 
   for (const name of eventNames) {
