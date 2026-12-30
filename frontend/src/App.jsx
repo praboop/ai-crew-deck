@@ -3185,7 +3185,7 @@ function InboxDrawer({
                           onJumpTask(t.taskId, t.root.id);
                         }}
                       >
-                        Open task →
+                        View task →
                       </button>
                       <button
                         type="button"
@@ -3237,7 +3237,7 @@ function InboxDrawer({
                         else onJumpTask(item.taskId, item.messageId);
                       }}
                     >
-                      {item.type === "proposal" ? "Review rule →" : "Open task →"}
+                      {item.type === "proposal" ? "Review rule →" : "View task →"}
                     </button>
                   </div>
                 </div>
