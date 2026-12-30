@@ -2274,7 +2274,7 @@ def _run_main_loop(
                 kind = msg.get("kind", "")
                 tid = msg["task_id"]
                 m_label = f"M{msg['milestone_number']}/{msg['task_number']}"
-                if kind in ACTIONABLE_KINDS:
+                if kind in ACTIONABLE_KINDS or (msg.get("from_agent") or "").strip().lower() == "human":
                     if tid in handled_task_ids_on_boot and kind == "delegate":
                         handled_task_ids_on_boot.discard(tid)
                         continue
