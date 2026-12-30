@@ -4,18 +4,22 @@ import {
   approveRuleProposal,
   createTask,
   deleteAgent,
+  deleteResource,
   fetchActivity,
   fetchBoard,
   fetchMetrics,
+  fetchResources,
   fetchWorktrees,
   markDirectMessagesRead,
   postMessage,
   rejectRuleProposal,
+  releaseResource,
   resetBoard,
   resetRules,
   resumeAgent,
   resumeTask,
   saveAgentProfile,
+  saveResource,
   saveRule,
   saveSettings,
   sendDirectMessage,
@@ -25,7 +29,7 @@ import {
   updateMilestoneWorktree,
 } from "./api.js";
 
-const APP_VERSION = "0.4.0";
+const APP_VERSION = "0.5.0";
 const REPO_URL = "https://github.com/praboop/ai-crew-deck";
 const STORAGE_KEY = "aicrewdeck_ui_prefs_v1";
 const MAX_INLINE_AGENTS = 5;
@@ -2139,6 +2143,7 @@ function NewTaskModal({ onClose, onCreated }) {
     assigned_agent: "",
     initial_status: "todo",
     capability_tags: "",
+    required_resources: "",
   });
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -2153,6 +2158,7 @@ function NewTaskModal({ onClose, onCreated }) {
         milestone_number: Number(form.milestone_number),
         assigned_agent: form.assigned_agent.trim() || null,
         capability_tags: form.capability_tags.trim() || null,
+        required_resources: form.required_resources.trim() || null,
       });
       onCreated();
       onClose();
@@ -2224,14 +2230,25 @@ function NewTaskModal({ onClose, onCreated }) {
             />
           </div>
 
-          <div className="form-field">
-            <label>Capability Tags (optional, comma-separated)</label>
-            <input
-              type="text"
-              value={form.capability_tags}
-              onChange={(e) => setForm({ ...form, capability_tags: e.target.value })}
-              placeholder="backend, tests, docs"
-            />
+          <div className="form-grid">
+            <div className="form-field">
+              <label>Capability Tags (comma-separated)</label>
+              <input
+                type="text"
+                value={form.capability_tags}
+                onChange={(e) => setForm({ ...form, capability_tags: e.target.value })}
+                placeholder="backend, tests, docs"
+              />
+            </div>
+            <div className="form-field">
+              <label>Required Resources (comma-separated)</label>
+              <input
+                type="text"
+                value={form.required_resources}
+                onChange={(e) => setForm({ ...form, required_resources: e.target.value })}
+                placeholder="sdk-lock, dev-ports"
+              />
+            </div>
           </div>
 
           <div className="form-field">
@@ -2584,11 +2601,24 @@ function TaskDetailPane({
       </div>
 
       <div className="detail-scroll" ref={scrollRef}>
-        {tags.length > 0 && (
+        {(tags.length > 0 || (task.required_resources || []).length > 0 || (task.leases || []).length > 0) && (
           <div className="cap-chips" style={{ marginBottom: 0 }}>
             {tags.map((tag) => (
               <span key={tag} className="cap-chip">{tag}</span>
             ))}
+            {(task.required_resources || []).map((rn) => (
+              <span key={`req-${rn}`} className="cap-chip" style={{ borderColor: "rgba(251, 191, 36, 0.45)", color: "var(--waiting)" }} title={`Requires resource '${rn}'`}>
+                🔒 {rn}
+              </span>
+            ))}
+            {(task.leases || []).map((lease) => {
+              const envPairs = Object.entries(lease.env || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+              return (
+                <span key={`lease-${lease.id}`} className="cap-chip" style={{ borderColor: "rgba(52, 211, 153, 0.45)", color: "var(--done)" }} title={`Held by ${lease.holder_agent}${lease.expires_at ? ` until ${formatTime(lease.expires_at)}` : ""}`}>
+                  ✓ {lease.resource_name}{envPairs ? `: ${envPairs}` : ""}
+                </span>
+              );
+            })}
           </div>
         )}
 
@@ -3024,6 +3054,227 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, onClose
   );
 }
 
+function ResourcesModal({ resources, onClose, onUpdated }) {
+  const [form, setForm] = useState({
+    name: "",
+    kind: "lease",
+    capacity: 1,
+    ttl_seconds: 900,
+    port_start: 18100,
+    port_end: 18199,
+    ports_per_lease: 2,
+    env_var_names: "DEV_PORT,API_PORT",
+    description: "",
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  async function refresh() {
+    try {
+      const res = await fetchResources();
+      onUpdated(res.resources || []);
+    } catch {
+      // Keep current list on transient error.
+    }
+  }
+
+  async function handleSave(e) {
+    e.preventDefault();
+    const clean = form.name.trim().toLowerCase().replace(/\s+/g, "-");
+    if (!clean) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const payload = {
+        kind: form.kind,
+        capacity: Number(form.capacity) || 1,
+        ttl_seconds: Number(form.ttl_seconds) || 0,
+        ports_per_lease: Number(form.ports_per_lease) || 1,
+        env_var_names: form.env_var_names.trim() || null,
+        description: form.description.trim(),
+      };
+      if (form.kind === "port_pool") {
+        payload.port_start = Number(form.port_start);
+        payload.port_end = Number(form.port_end);
+      }
+      await saveResource(clean, payload);
+      setNotice(`Saved resource '${clean}'.`);
+      setForm((f) => ({ ...f, name: "", description: "" }));
+      await refresh();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleForceRelease(resName, leaseId) {
+    setError("");
+    try {
+      await releaseResource(resName, { agent: "human", lease_id: leaseId, force: true });
+      setNotice(`Released lease #${leaseId} on '${resName}'.`);
+      await refresh();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleDelete(resName) {
+    setError("");
+    try {
+      await deleteResource(resName);
+      setNotice(`Deleted resource '${resName}'.`);
+      await refresh();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>Resources &amp; Port Pools</h2>
+          <span className="milestone-badge">{resources.length} configured</span>
+        </div>
+        <p className="rules-subtitle">
+          Board-managed mutex leases (SDKs, devices, compilers) and port pools for parallel worktrees. Dead/disconnected owners auto-release after ~3s or TTL expiry.
+        </p>
+        {error && <div className="error-banner">{error}</div>}
+        {notice && <p className="rules-status" style={{ margin: "0 0 8px" }}>{notice}</p>}
+
+        {resources.length === 0 ? (
+          <p className="rules-subtitle" style={{ margin: "8px 0 14px" }}>
+            No resources configured yet. Add an exclusive lease (e.g. <code>sdk-lock</code>) or a port pool (e.g. <code>dev-ports</code>) below.
+          </p>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14, maxHeight: 240, overflowY: "auto" }}>
+            {resources.map((r) => (
+              <div key={r.name} className="checkpoint-box" style={{ marginBottom: 0 }}>
+                <div className="checkpoint-head">
+                  <span>
+                    <strong>🔒 {r.name}</strong>{" "}
+                    <span className="msg-time">
+                      ({r.kind === "port_pool" ? `ports ${r.port_start}-${r.port_end}, ${r.ports_per_lease}/lease` : `capacity ${r.capacity}`} · TTL {r.ttl_seconds || "∞"}s)
+                    </span>
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className={`agent-quota ${r.available_count === 0 ? "exhausted" : "ok"}`}>
+                      {r.leases.length}/{r.total_slots} held
+                    </span>
+                    <button type="button" className="btn" style={{ padding: "2px 7px", fontSize: 11 }} onClick={() => handleDelete(r.name)}>
+                      Delete
+                    </button>
+                  </div>
+                </div>
+                {r.description && <p className="checkpoint-summary" style={{ marginBottom: 4 }}>{r.description}</p>}
+                {r.leases.length > 0 ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                    {r.leases.map((l) => (
+                      <div key={l.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5, fontFamily: "var(--mono)" }}>
+                        <span>
+                          {l.holder_agent}
+                          {l.task_id ? ` · task #${l.task_id}` : ""}
+                          {l.ports?.length ? ` · ports [${l.ports.join(", ")}]` : ""}
+                          {l.expires_at ? ` · exp ${formatTime(l.expires_at)}` : ""}
+                        </span>
+                        <button type="button" className="btn btn-danger" style={{ padding: "1px 7px", fontSize: 10.5 }} onClick={() => handleForceRelease(r.name, l.id)}>
+                          Force Release
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="msg-time">Free — no active holders.</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form onSubmit={handleSave} className="quota-section">
+          <div className="quota-section-head">
+            <span>Add / Update Resource</span>
+          </div>
+          <div className="form-grid">
+            <div className="form-field">
+              <label>Name (slug)</label>
+              <input
+                type="text"
+                required
+                value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                placeholder="sdk-lock or dev-ports"
+              />
+            </div>
+            <div className="form-field">
+              <label>Kind</label>
+              <select
+                value={form.kind}
+                onChange={(e) => setForm({ ...form, kind: e.target.value })}
+                style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)", padding: "7px 10px", borderRadius: "6px" }}
+              >
+                <option value="lease">lease (exclusive / counted mutex)</option>
+                <option value="port_pool">port_pool (unique ports per worktree)</option>
+              </select>
+            </div>
+          </div>
+
+          {form.kind === "lease" ? (
+            <div className="form-grid">
+              <div className="form-field">
+                <label>Capacity (concurrent holders)</label>
+                <input type="number" min={1} value={form.capacity} onChange={(e) => setForm({ ...form, capacity: e.target.value })} />
+              </div>
+              <div className="form-field">
+                <label>TTL seconds (0 = no expiry)</label>
+                <input type="number" min={0} max={86400} value={form.ttl_seconds} onChange={(e) => setForm({ ...form, ttl_seconds: e.target.value })} />
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="form-grid">
+                <div className="form-field">
+                  <label>Port Start</label>
+                  <input type="number" min={1024} max={65535} value={form.port_start} onChange={(e) => setForm({ ...form, port_start: e.target.value })} />
+                </div>
+                <div className="form-field">
+                  <label>Port End</label>
+                  <input type="number" min={1024} max={65535} value={form.port_end} onChange={(e) => setForm({ ...form, port_end: e.target.value })} />
+                </div>
+              </div>
+              <div className="form-grid">
+                <div className="form-field">
+                  <label>Ports per Lease</label>
+                  <input type="number" min={1} max={20} value={form.ports_per_lease} onChange={(e) => setForm({ ...form, ports_per_lease: e.target.value })} />
+                </div>
+                <div className="form-field">
+                  <label>Env Var Names (comma-separated)</label>
+                  <input type="text" value={form.env_var_names} onChange={(e) => setForm({ ...form, env_var_names: e.target.value })} placeholder="DEV_PORT,API_PORT" />
+                </div>
+              </div>
+            </>
+          )}
+
+          <div className="form-field">
+            <label>Description (optional)</label>
+            <input type="text" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Shared build toolchain or local integration server ports" />
+          </div>
+
+          <div className="modal-actions">
+            <button type="button" className="btn" onClick={onClose}>Close</button>
+            <button type="submit" className="btn btn-primary" disabled={busy || !form.name.trim()}>
+              {busy ? "Saving..." : "Save Resource"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const initialPrefs = useMemo(() => loadUiPrefs(), []);
   const [board, setBoard] = useState({ milestones: [], counts: { ...EMPTY_COUNTS } });
@@ -3033,6 +3284,7 @@ export default function App() {
   const [docsSynced, setDocsSynced] = useState(false);
   const [settings, setSettings] = useState({ max_review_rounds: 5, board_paused: false });
   const [agents, setAgents] = useState([]);
+  const [resources, setResources] = useState([]);
   const [activityByTask, setActivityByTask] = useState({});
   const hydratedActivityRef = useRef(new Set());
   const [conn, setConn] = useState("connecting");
@@ -3047,6 +3299,7 @@ export default function App() {
   const [showNewModal, setShowNewModal] = useState(false);
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [showMetricsModal, setShowMetricsModal] = useState(false);
+  const [showResourcesModal, setShowResourcesModal] = useState(false);
   const [showMaintModal, setShowMaintModal] = useState(false);
   const [showInbox, setShowInbox] = useState(false);
   const [inboxInitTab, setInboxInitTab] = useState("attention");
@@ -3102,6 +3355,7 @@ export default function App() {
       setDocsSynced(!!data.docs_synced);
       if (data.settings) setSettings(data.settings);
       if (data.agents) setAgents(data.agents);
+      if (data.resources) setResources(data.resources);
       setError("");
     } catch (err) {
       setError(err.message);
@@ -3236,6 +3490,9 @@ export default function App() {
         agent_removed: ({ name }) => {
           if (!name) return;
           setAgents((prev) => prev.filter((a) => a.name !== name));
+        },
+        resources_updated: ({ resources: nextResources }) => {
+          if (Array.isArray(nextResources)) setResources(nextResources);
         },
         board_reset: () => {
           hydratedActivityRef.current.clear();
@@ -3581,6 +3838,18 @@ export default function App() {
           </button>
           <button type="button" className="btn" onClick={() => setShowMetricsModal(true)}>
             Metrics
+          </button>
+          <button
+            type="button"
+            className={`btn ${resources.some((r) => (r.leases || []).length > 0) ? "btn-rules-stale" : ""}`}
+            onClick={() => setShowResourcesModal(true)}
+            title="Manage exclusive resource leases (SDKs, devices) and port pools"
+          >
+            🔒 Resources
+            {(() => {
+              const held = resources.reduce((sum, r) => sum + (r.leases?.length || 0), 0);
+              return held > 0 ? <span className="proposal-count-badge">{held}</span> : null;
+            })()}
           </button>
           <button
             type="button"
@@ -3933,6 +4202,14 @@ export default function App() {
       )}
 
       {showMetricsModal && <MetricsModal onClose={() => setShowMetricsModal(false)} />}
+
+      {showResourcesModal && (
+        <ResourcesModal
+          resources={resources}
+          onClose={() => setShowResourcesModal(false)}
+          onUpdated={setResources}
+        />
+      )}
 
       {flowTask && (
         <SequenceModal

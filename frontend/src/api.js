@@ -240,6 +240,49 @@ export async function saveSettings(payload) {
   return res.json();
 }
 
+export async function fetchResources() {
+  const res = await fetch("/api/resources");
+  if (!res.ok) throw new Error(`Failed to fetch resources (${res.status})`);
+  return res.json();
+}
+
+export async function saveResource(name, payload) {
+  const res = await fetch(`/api/resources/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to save resource (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function deleteResource(name) {
+  const res = await fetch(`/api/resources/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to delete resource (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function releaseResource(name, payload) {
+  const res = await fetch(`/api/resources/${encodeURIComponent(name)}/release`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to release resource (${res.status})`);
+  }
+  return res.json();
+}
+
 export function subscribeEvents(handlers, onStatusChange) {
   const source = new EventSource("/api/events");
 
@@ -262,6 +305,7 @@ export function subscribeEvents(handlers, onStatusChange) {
     "agent_updated",
     "agent_removed",
     "settings_updated",
+    "resources_updated",
   ];
 
   for (const name of eventNames) {

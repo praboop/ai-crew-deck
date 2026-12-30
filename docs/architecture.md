@@ -144,7 +144,7 @@ stateDiagram-v2
 | `backend/events.py` | In-memory `EventHub`: SSE broadcast queues, `asyncio.Event` long-poll waiters, 200-line activity ring buffer |
 | `backend/worktrees.py` | Safe sibling git worktree harness (`create`, `list`, `sync`, `merge --ff-only`, `remove`) |
 | `backend/main.py` | FastAPI REST API, SSE stream, SPA serving (`frontend/dist`), automatic claim/approve worktree orchestration |
-| `backend/mcp_server.py` | Stdio MCP wrapper (29 tools, `MCPServer` / `FastMCP` compatible) with handshake `instructions` |
+| `backend/mcp_server.py` | Stdio MCP wrapper (33 tools, `MCPServer` / `FastMCP` compatible) with handshake `instructions` and live SSE presence |
 | `backend/agent_runner.py` | Zero-idle long-poll CLI runner: live output streaming, SHA-256 checkpoints, pause/resume resync, quota probe, worktree `cwd` |
 | `backend/demo_agents.py` | End-to-end sample workflow script (`supervisor` + `worker-1/2/3`) |
 | `frontend/src/api.js` | Fetch wrappers + SSE subscription helper |

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,16 @@ DEFAULT_RULES: dict[str, str] = _load_default_rules()
 
 _STATUS_SQL = "('backlog','todo','in_progress','needs_info','on_hold','in_review','changes_requested','done','failed')"
 _KIND_SQL = "('delegate','status','question','answer','review_request','review_feedback','result','error')"
+
+
+class ResourceBusyError(Exception):
+    """Raised when a required resource lease or port pool is exhausted."""
+
+    def __init__(self, resource_name: str, holders: list[dict[str, Any]], detail: str) -> None:
+        self.resource_name = resource_name
+        self.holders = holders
+        self.detail = detail
+        super().__init__(detail)
 
 
 class BoardPausedError(Exception):
@@ -307,6 +317,8 @@ def _ensure_extra_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE tasks ADD COLUMN checkpoint_json TEXT;")
     if "capability_tags" not in task_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN capability_tags TEXT NOT NULL DEFAULT '';")
+    if "required_resources" not in task_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN required_resources TEXT NOT NULL DEFAULT '';")
     if "worktree_path" not in task_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN worktree_path TEXT;")
     if "worktree_branch" not in task_cols:
@@ -370,6 +382,7 @@ def init_db() -> None:
                 status TEXT NOT NULL CHECK(status IN {_STATUS_SQL}),
                 checkpoint_json TEXT,
                 capability_tags TEXT NOT NULL DEFAULT '',
+                required_resources TEXT NOT NULL DEFAULT '',
                 worktree_path TEXT,
                 worktree_branch TEXT,
                 base_commit TEXT,
@@ -444,11 +457,39 @@ def init_db() -> None:
                 read_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS resources (
+                name TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK(kind IN ('lease','port_pool')) DEFAULT 'lease',
+                capacity INTEGER NOT NULL DEFAULT 1,
+                ttl_seconds INTEGER NOT NULL DEFAULT 900,
+                port_start INTEGER,
+                port_end INTEGER,
+                ports_per_lease INTEGER NOT NULL DEFAULT 2,
+                env_var_names TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS resource_leases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_name TEXT NOT NULL REFERENCES resources(name) ON DELETE CASCADE,
+                holder_agent TEXT NOT NULL,
+                task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+                ports_json TEXT NOT NULL DEFAULT '[]',
+                env_json TEXT NOT NULL DEFAULT '{{}}',
+                note TEXT NOT NULL DEFAULT '',
+                acquired_at TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL,
+                expires_at TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tasks_milestone ON tasks(milestone_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
             CREATE INDEX IF NOT EXISTS idx_messages_to_agent ON messages(to_agent, id);
             CREATE INDEX IF NOT EXISTS idx_proposals_status ON rule_proposals(status, id);
             CREATE INDEX IF NOT EXISTS idx_direct_messages_to ON direct_messages(to_agent, read_at, id);
+            CREATE INDEX IF NOT EXISTS idx_resource_leases_name ON resource_leases(resource_name, task_id, holder_agent);
             """
         )
 
@@ -678,6 +719,7 @@ def _hydrate_task(d: dict[str, Any]) -> dict[str, Any]:
     else:
         d["checkpoint"] = None
     d["capability_tags"] = _parse_tags(d.get("capability_tags"))
+    d["required_resources"] = _parse_tags(d.get("required_resources"))
     return d
 
 
@@ -1571,12 +1613,14 @@ def create_task(
     assigned_agent: str | None,
     initial_status: str = "todo",
     capability_tags: str | list[str] | None = None,
+    required_resources: str | list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, bool]:
     if initial_status not in ("backlog", "todo"):
         raise ValueError("initial_status must be 'backlog' or 'todo'.")
     now = utc_now()
     assigned_clean = assigned_agent.strip() if assigned_agent and assigned_agent.strip() else None
     tags_str = _join_tags(capability_tags)
+    res_str = _join_tags(required_resources)
 
     with get_conn() as conn:
         m_row = conn.execute(
@@ -1610,9 +1654,9 @@ def create_task(
             """
             INSERT INTO tasks (
                 milestone_id, task_number, title, description,
-                source_agent, assigned_agent, status, capability_tags, created_at, updated_at
+                source_agent, assigned_agent, status, capability_tags, required_resources, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 m_row["id"],
@@ -1623,6 +1667,7 @@ def create_task(
                 assigned_clean,
                 initial_status,
                 tags_str,
+                res_str,
                 now,
                 now,
             ),
@@ -1657,6 +1702,7 @@ def update_task(
     description: str | None = None,
     capability_tags: str | list[str] | None = None,
     assigned_agent: str | None = None,
+    required_resources: str | list[str] | None = None,
 ) -> dict[str, Any]:
     """Update a backlog/todo task's details just-in-time before activating or claiming it."""
     now = utc_now()
@@ -1681,6 +1727,11 @@ def update_task(
             if capability_tags is not None
             else ",".join(existing["capability_tags"])
         )
+        new_res = (
+            _join_tags(required_resources)
+            if required_resources is not None
+            else ",".join(existing.get("required_resources", []))
+        )
         new_assigned = (
             (assigned_agent.strip() or None)
             if assigned_agent is not None
@@ -1689,10 +1740,10 @@ def update_task(
         conn.execute(
             """
             UPDATE tasks
-            SET title = ?, description = ?, capability_tags = ?, assigned_agent = ?, updated_at = ?
+            SET title = ?, description = ?, capability_tags = ?, required_resources = ?, assigned_agent = ?, updated_at = ?
             WHERE id = ?
             """,
-            (new_title, new_desc, new_tags, new_assigned, now, task_id),
+            (new_title, new_desc, new_tags, new_res, new_assigned, now, task_id),
         )
         updated = _task_with_milestone(conn, task_id)
         assert updated is not None
@@ -1893,6 +1944,18 @@ def claim_task(task_id: int, agent: str, note: str | None = None) -> tuple[dict[
                 f"(status='{existing['status']}', assigned_agent='{existing['assigned_agent']}')"
             )
 
+        req_resources = _parse_tags(existing.get("required_resources"))
+        if req_resources:
+            _purge_expired_leases_conn(conn, now)
+            for res_name in req_resources:
+                _acquire_resource_conn(
+                    conn,
+                    name=res_name,
+                    agent=agent_clean,
+                    task_id=task_id,
+                    note=f"task {existing['task_number']}",
+                )
+
         if existing["status"] == "changes_requested":
             default_note = f"Picked up review feedback for {existing['task_number']} and moved to in_progress."
         elif existing["status"] == "on_hold" and agent_clean == existing["source_agent"] and existing["assigned_agent"] != agent_clean:
@@ -2010,6 +2073,7 @@ def approve_task(
             "UPDATE tasks SET status = 'done', capability_tags = ?, updated_at = ? WHERE id = ?",
             (tags_str, now, task_id),
         )
+        _release_task_leases_conn(conn, task_id)
         msg_cur = conn.execute(
             """
             INSERT INTO messages (task_id, from_agent, to_agent, kind, body, created_at)
@@ -2129,6 +2193,7 @@ def report_quota_exhausted(
                 "UPDATE tasks SET checkpoint_json = ?, status = 'on_hold', updated_at = ? WHERE id = ?",
                 (json.dumps(checkpoint), now, task_id),
             )
+            _release_task_leases_conn(conn, task_id)
         else:
             conn.execute(
                 "UPDATE tasks SET checkpoint_json = ?, updated_at = ? WHERE id = ?",
@@ -2231,6 +2296,8 @@ def save_checkpoint(
             "UPDATE tasks SET checkpoint_json = ?, status = ?, updated_at = ? WHERE id = ?",
             (json.dumps(checkpoint), new_status, now, task_id),
         )
+        if set_on_hold:
+            _release_task_leases_conn(conn, task_id)
 
         msg_dict: dict[str, Any] | None = None
         if set_on_hold and existing["status"] not in ("done", "failed"):
@@ -2442,6 +2509,8 @@ def update_task_status(
             "UPDATE tasks SET status = ?, assigned_agent = ?, updated_at = ? WHERE id = ?",
             (status, assigned, now, task_id),
         )
+        if status in ("done", "failed", "on_hold"):
+            _release_task_leases_conn(conn, task_id)
 
         if kind and kind in VALID_KINDS:
             msg_kind = kind
@@ -2669,6 +2738,17 @@ def get_board() -> dict[str, Any]:
             ).fetchone()
             docs_synced = sync_row is not None
 
+        resources = _list_resources_conn(conn)
+        leases_by_task: dict[int, list[dict[str, Any]]] = {}
+        for res in resources:
+            for lease in res["leases"]:
+                tid = lease.get("task_id")
+                if tid is not None:
+                    leases_by_task.setdefault(int(tid), []).append(lease)
+        for ms in milestones:
+            for t in ms["tasks"]:
+                t["leases"] = leases_by_task.get(int(t["id"]), [])
+
         return {
             "milestones": milestones,
             "counts": counts,
@@ -2680,6 +2760,7 @@ def get_board() -> dict[str, Any]:
             "docs_synced": docs_synced,
             "settings": settings,
             "agents": agents,
+            "resources": resources,
         }
 
 
@@ -2849,3 +2930,385 @@ def reset_board(
             )
             cleared.append("settings")
         return {"ok": True, "cleared": cleared}
+
+
+# ---------- Generalized Resource Leases & Port Pools ----------
+
+VALID_RESOURCE_KINDS = ("lease", "port_pool")
+
+
+def _normalize_resource_name(raw: str) -> str:
+    clean = (raw or "").strip().lower().replace(" ", "-")
+    if not clean:
+        raise ValueError("Resource name is required.")
+    return clean
+
+
+def _expires_at_iso(now_iso: str, ttl_seconds: int) -> str | None:
+    if ttl_seconds <= 0:
+        return None
+    base = datetime.fromisoformat(now_iso)
+    return (base + timedelta(seconds=ttl_seconds)).isoformat(timespec="milliseconds")
+
+
+def _hydrate_lease(row: sqlite3.Row) -> dict[str, Any]:
+    d = _row_to_dict(row)
+    try:
+        d["ports"] = json.loads(d.pop("ports_json", "[]") or "[]")
+    except Exception:
+        d["ports"] = []
+    try:
+        d["env"] = json.loads(d.pop("env_json", "{}") or "{}")
+    except Exception:
+        d["env"] = {}
+    return d
+
+
+def _purge_expired_leases_conn(conn: sqlite3.Connection, now_iso: str) -> int:
+    cur = conn.execute(
+        "DELETE FROM resource_leases WHERE expires_at IS NOT NULL AND expires_at <= ?",
+        (now_iso,),
+    )
+    return cur.rowcount
+
+
+def _list_resources_conn(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    now = utc_now()
+    _purge_expired_leases_conn(conn, now)
+    res_rows = conn.execute("SELECT * FROM resources ORDER BY name").fetchall()
+    lease_rows = conn.execute("SELECT * FROM resource_leases ORDER BY id").fetchall()
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for lr in lease_rows:
+        ld = _hydrate_lease(lr)
+        by_name.setdefault(ld["resource_name"], []).append(ld)
+
+    out: list[dict[str, Any]] = []
+    for rr in res_rows:
+        rd = _row_to_dict(rr)
+        leases = by_name.get(rd["name"], [])
+        rd["leases"] = leases
+        rd["env_var_names"] = [x.strip() for x in (rd.get("env_var_names") or "").split(",") if x.strip()]
+        if rd["kind"] == "port_pool":
+            total_ports = max(0, (rd["port_end"] or 0) - (rd["port_start"] or 0) + 1) if rd["port_start"] and rd["port_end"] else 0
+            used_ports = sorted({p for l in leases for p in (l.get("ports") or [])})
+            per_lease = max(1, int(rd.get("ports_per_lease") or 1))
+            rd["used_ports"] = used_ports
+            rd["total_slots"] = total_ports // per_lease
+            rd["available_count"] = max(0, (total_ports - len(used_ports)) // per_lease)
+        else:
+            cap = max(1, int(rd.get("capacity") or 1))
+            rd["capacity"] = cap
+            rd["total_slots"] = cap
+            rd["available_count"] = max(0, cap - len(leases))
+        out.append(rd)
+    return out
+
+
+def _acquire_resource_conn(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    agent: str,
+    task_id: int | None = None,
+    note: str = "",
+    ttl_seconds: int | None = None,
+) -> dict[str, Any]:
+    now = utc_now()
+    clean_name = _normalize_resource_name(name)
+    clean_agent = agent.strip()
+    if not clean_agent:
+        raise ValueError("Agent name is required.")
+    res_row = conn.execute("SELECT * FROM resources WHERE name = ?", (clean_name,)).fetchone()
+    if not res_row:
+        raise LookupError(f"Resource '{clean_name}' is not defined. Define it first in Resources UI or PUT /api/resources/{clean_name}.")
+
+    eff_ttl = int(ttl_seconds) if ttl_seconds is not None and ttl_seconds >= 0 else int(res_row["ttl_seconds"] or 0)
+    expires_at = _expires_at_iso(now, eff_ttl)
+
+    # Idempotent renew if same (resource_name, holder_agent, task_id) already holds it.
+    if task_id is not None:
+        existing = conn.execute(
+            "SELECT * FROM resource_leases WHERE resource_name = ? AND holder_agent = ? AND task_id = ?",
+            (clean_name, clean_agent, task_id),
+        ).fetchone()
+    else:
+        existing = conn.execute(
+            "SELECT * FROM resource_leases WHERE resource_name = ? AND holder_agent = ? AND task_id IS NULL",
+            (clean_name, clean_agent),
+        ).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE resource_leases SET heartbeat_at = ?, expires_at = ?, note = ? WHERE id = ?",
+            (now, expires_at, note.strip() or existing["note"], existing["id"]),
+        )
+        return _hydrate_lease(
+            conn.execute("SELECT * FROM resource_leases WHERE id = ?", (existing["id"],)).fetchone()
+        )
+
+    active_rows = conn.execute(
+        "SELECT * FROM resource_leases WHERE resource_name = ? ORDER BY id",
+        (clean_name,),
+    ).fetchall()
+    active_leases = [_hydrate_lease(r) for r in active_rows]
+
+    ports: list[int] = []
+    env_map: dict[str, str] = {}
+    if res_row["kind"] == "port_pool":
+        p_start = int(res_row["port_start"] or 0)
+        p_end = int(res_row["port_end"] or 0)
+        per_lease = max(1, int(res_row["ports_per_lease"] or 1))
+        used_ports = {int(p) for l in active_leases for p in (l.get("ports") or [])}
+        free_ports = [p for p in range(p_start, p_end + 1) if p not in used_ports]
+        if len(free_ports) < per_lease:
+            raise ResourceBusyError(
+                clean_name,
+                active_leases,
+                f"Port pool '{clean_name}' has no {per_lease} free port(s) in {p_start}-{p_end}.",
+            )
+        ports = free_ports[:per_lease]
+        var_names = [x.strip() for x in (res_row["env_var_names"] or "").split(",") if x.strip()]
+        for idx, port_num in enumerate(ports):
+            key = var_names[idx] if idx < len(var_names) else f"AICREWDECK_PORT_{idx + 1}"
+            env_map[key] = str(port_num)
+    else:
+        cap = max(1, int(res_row["capacity"] or 1))
+        if len(active_leases) >= cap:
+            holders_txt = ", ".join(
+                f"{l['holder_agent']}" + (f" (task #{l['task_id']})" if l.get("task_id") else "")
+                for l in active_leases
+            )
+            raise ResourceBusyError(
+                clean_name,
+                active_leases,
+                f"Resource '{clean_name}' is busy ({len(active_leases)}/{cap} held by {holders_txt}).",
+            )
+
+    cur = conn.execute(
+        """
+        INSERT INTO resource_leases (
+            resource_name, holder_agent, task_id, ports_json, env_json, note,
+            acquired_at, heartbeat_at, expires_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            clean_name,
+            clean_agent,
+            task_id,
+            json.dumps(ports),
+            json.dumps(env_map),
+            note.strip(),
+            now,
+            now,
+            expires_at,
+        ),
+    )
+    return _hydrate_lease(
+        conn.execute("SELECT * FROM resource_leases WHERE id = ?", (cur.lastrowid,)).fetchone()
+    )
+
+
+def _release_task_leases_conn(conn: sqlite3.Connection, task_id: int) -> int:
+    cur = conn.execute("DELETE FROM resource_leases WHERE task_id = ?", (task_id,))
+    return cur.rowcount
+
+
+def list_resources() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        return _list_resources_conn(conn)
+
+
+def upsert_resource(
+    *,
+    name: str,
+    kind: str = "lease",
+    capacity: int = 1,
+    ttl_seconds: int = 900,
+    port_start: int | None = None,
+    port_end: int | None = None,
+    ports_per_lease: int = 2,
+    env_var_names: str | list[str] | None = None,
+    description: str = "",
+) -> dict[str, Any]:
+    clean_name = _normalize_resource_name(name)
+    clean_kind = (kind or "lease").strip().lower()
+    if clean_kind not in VALID_RESOURCE_KINDS:
+        raise ValueError(f"kind must be one of {VALID_RESOURCE_KINDS}")
+    cap = max(1, int(capacity or 1))
+    ttl = int(ttl_seconds or 0)
+    if ttl != 0 and (ttl < 30 or ttl > 86400):
+        raise ValueError("ttl_seconds must be 0 (no expiry) or between 30 and 86400.")
+    per_lease = max(1, int(ports_per_lease or 1))
+    p_start = int(port_start) if port_start is not None else None
+    p_end = int(port_end) if port_end is not None else None
+    if clean_kind == "port_pool":
+        if p_start is None or p_end is None or p_start < 1024 or p_end > 65535 or p_end < p_start:
+            raise ValueError("port_pool requires valid port_start and port_end (1024-65535, port_end >= port_start).")
+        if (p_end - p_start + 1) < per_lease:
+            raise ValueError("Port range must be at least ports_per_lease wide.")
+    if isinstance(env_var_names, list):
+        env_str = ",".join(str(x).strip() for x in env_var_names if str(x).strip())
+    else:
+        env_str = ",".join(x.strip() for x in (env_var_names or "").split(",") if x.strip())
+
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO resources (
+                name, kind, capacity, ttl_seconds, port_start, port_end,
+                ports_per_lease, env_var_names, description, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                kind = excluded.kind,
+                capacity = excluded.capacity,
+                ttl_seconds = excluded.ttl_seconds,
+                port_start = excluded.port_start,
+                port_end = excluded.port_end,
+                ports_per_lease = excluded.ports_per_lease,
+                env_var_names = excluded.env_var_names,
+                description = excluded.description,
+                updated_at = excluded.updated_at
+            """,
+            (clean_name, clean_kind, cap, ttl, p_start, p_end, per_lease, env_str, description.strip(), now, now),
+        )
+        all_res = _list_resources_conn(conn)
+        return [r for r in all_res if r["name"] == clean_name][0]
+
+
+def delete_resource(name: str) -> bool:
+    clean_name = _normalize_resource_name(name)
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM resources WHERE name = ?", (clean_name,))
+        return cur.rowcount > 0
+
+
+def acquire_resource(
+    *,
+    name: str,
+    agent: str,
+    task_id: int | None = None,
+    note: str = "",
+    ttl_seconds: int | None = None,
+) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        _purge_expired_leases_conn(conn, now)
+        return _acquire_resource_conn(
+            conn,
+            name=name,
+            agent=agent,
+            task_id=task_id,
+            note=note,
+            ttl_seconds=ttl_seconds,
+        )
+
+
+def release_resource(
+    *,
+    name: str,
+    agent: str,
+    task_id: int | None = None,
+    lease_id: int | None = None,
+    force: bool = False,
+) -> int:
+    clean_name = _normalize_resource_name(name)
+    clean_agent = agent.strip()
+    now = utc_now()
+    with get_conn() as conn:
+        _purge_expired_leases_conn(conn, now)
+        if lease_id is not None:
+            row = conn.execute(
+                "SELECT * FROM resource_leases WHERE id = ? AND resource_name = ?",
+                (lease_id, clean_name),
+            ).fetchone()
+            if not row:
+                return 0
+            if not force and clean_agent not in ("human", row["holder_agent"]):
+                raise PermissionError(f"Only holder '{row['holder_agent']}' or human (force=true) can release lease #{lease_id}.")
+            cur = conn.execute("DELETE FROM resource_leases WHERE id = ?", (lease_id,))
+            return cur.rowcount
+        if force or clean_agent == "human":
+            if task_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM resource_leases WHERE resource_name = ? AND task_id = ?",
+                    (clean_name, task_id),
+                )
+            else:
+                cur = conn.execute("DELETE FROM resource_leases WHERE resource_name = ?", (clean_name,))
+            return cur.rowcount
+        if task_id is not None:
+            cur = conn.execute(
+                "DELETE FROM resource_leases WHERE resource_name = ? AND holder_agent = ? AND task_id = ?",
+                (clean_name, clean_agent, task_id),
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM resource_leases WHERE resource_name = ? AND holder_agent = ?",
+                (clean_name, clean_agent),
+            )
+        return cur.rowcount
+
+
+def heartbeat_resource(
+    *,
+    name: str,
+    agent: str,
+    task_id: int | None = None,
+    ttl_seconds: int | None = None,
+) -> dict[str, Any] | None:
+    clean_name = _normalize_resource_name(name)
+    clean_agent = agent.strip()
+    now = utc_now()
+    with get_conn() as conn:
+        _purge_expired_leases_conn(conn, now)
+        res_row = conn.execute("SELECT ttl_seconds FROM resources WHERE name = ?", (clean_name,)).fetchone()
+        if not res_row:
+            return None
+        eff_ttl = int(ttl_seconds) if ttl_seconds is not None and ttl_seconds >= 0 else int(res_row["ttl_seconds"] or 0)
+        expires_at = _expires_at_iso(now, eff_ttl)
+        if task_id is not None:
+            row = conn.execute(
+                "SELECT * FROM resource_leases WHERE resource_name = ? AND holder_agent = ? AND task_id = ?",
+                (clean_name, clean_agent, task_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM resource_leases WHERE resource_name = ? AND holder_agent = ? AND task_id IS NULL",
+                (clean_name, clean_agent),
+            ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE resource_leases SET heartbeat_at = ?, expires_at = ? WHERE id = ?",
+            (now, expires_at, row["id"]),
+        )
+        return _hydrate_lease(
+            conn.execute("SELECT * FROM resource_leases WHERE id = ?", (row["id"],)).fetchone()
+        )
+
+
+def release_task_leases(task_id: int) -> int:
+    with get_conn() as conn:
+        return _release_task_leases_conn(conn, task_id)
+
+
+def release_agent_leases(agent: str) -> int:
+    clean_agent = agent.strip()
+    if not clean_agent:
+        return 0
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM resource_leases WHERE holder_agent = ?", (clean_agent,))
+        return cur.rowcount
+
+
+def get_task_leases(task_id: int) -> list[dict[str, Any]]:
+    now = utc_now()
+    with get_conn() as conn:
+        _purge_expired_leases_conn(conn, now)
+        rows = conn.execute(
+            "SELECT * FROM resource_leases WHERE task_id = ? ORDER BY id",
+            (task_id,),
+        ).fetchall()
+        return [_hydrate_lease(r) for r in rows]

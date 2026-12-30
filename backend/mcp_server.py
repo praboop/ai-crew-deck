@@ -302,6 +302,7 @@ async def create_task(
     assigned_agent: str = "",
     initial_status: str = "todo",
     capability_tags: str = "",
+    required_resources: str = "",
 ) -> dict[str, Any]:
     """Create a task under a milestone (auto-creates the milestone if missing).
 
@@ -328,6 +329,7 @@ async def create_task(
             "assigned_agent": assigned_agent or None,
             "initial_status": initial_status,
             "capability_tags": capability_tags or None,
+            "required_resources": required_resources or None,
         },
     )
 
@@ -363,6 +365,7 @@ async def update_task(
     description: str = "",
     capability_tags: str = "",
     assigned_agent: str = "",
+    required_resources: str = "",
 ) -> dict[str, Any]:
     """Update a `backlog` or `todo` task's details just-in-time before activating it.
 
@@ -377,6 +380,8 @@ async def update_task(
         body["capability_tags"] = capability_tags
     if assigned_agent:
         body["assigned_agent"] = assigned_agent
+    if required_resources:
+        body["required_resources"] = required_resources
     return await _request("PATCH", f"/api/tasks/{task_id}", json_body=body)
 
 
@@ -618,6 +623,81 @@ async def worktree_remove(task_id: int, agent: str = "", force: bool = False) ->
         f"/api/tasks/{task_id}/worktree",
         params={"agent": agent or DEFAULT_AGENT, "force": str(force).lower()},
     )
+
+
+@mcp.tool()
+async def list_resources() -> dict[str, Any]:
+    """List board-managed resource definitions (exclusive leases & port pools) with active holders."""
+    return await _request("GET", "/api/resources")
+
+
+@mcp.tool()
+async def define_resource(
+    name: str,
+    kind: str = "lease",
+    capacity: int = 1,
+    ttl_seconds: int = 900,
+    port_start: int = 0,
+    port_end: int = 0,
+    ports_per_lease: int = 2,
+    env_var_names: str = "",
+    description: str = "",
+) -> dict[str, Any]:
+    """Create or update a generalized resource lease or port pool definition.
+
+    - kind='lease': exclusive/counted mutex (e.g. SDK lock, emulator, physical device).
+    - kind='port_pool': allocates unique consecutive ports per task/worktree as env vars.
+    """
+    body: dict[str, Any] = {
+        "kind": kind,
+        "capacity": capacity,
+        "ttl_seconds": ttl_seconds,
+        "ports_per_lease": ports_per_lease,
+        "env_var_names": env_var_names or None,
+        "description": description,
+    }
+    if port_start > 0:
+        body["port_start"] = port_start
+    if port_end > 0:
+        body["port_end"] = port_end
+    return await _request("PUT", f"/api/resources/{name}", json_body=body)
+
+
+@mcp.tool()
+async def acquire_resource(
+    name: str,
+    agent: str = "",
+    task_id: int = 0,
+    note: str = "",
+    ttl_seconds: int = 0,
+) -> dict[str, Any]:
+    """Acquire or renew an exclusive/counted resource lease (or allocate ports from a port_pool)."""
+    body: dict[str, Any] = {
+        "agent": (agent or DEFAULT_AGENT).strip(),
+        "note": note,
+    }
+    if task_id > 0:
+        body["task_id"] = task_id
+    if ttl_seconds > 0:
+        body["ttl_seconds"] = ttl_seconds
+    return await _request("POST", f"/api/resources/{name}/acquire", json_body=body)
+
+
+@mcp.tool()
+async def release_resource(
+    name: str,
+    agent: str = "",
+    task_id: int = 0,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Release a held resource lease (pass force=true only as supervisor/human for a stale lock)."""
+    body: dict[str, Any] = {
+        "agent": (agent or DEFAULT_AGENT).strip(),
+        "force": force,
+    }
+    if task_id > 0:
+        body["task_id"] = task_id
+    return await _request("POST", f"/api/resources/{name}/release", json_body=body)
 
 
 @mcp.tool()

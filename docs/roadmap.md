@@ -6,8 +6,8 @@ Tracked enhancements for future releases. Completed features are documented in [
 
 ## Planned (Prioritized)
 
-### 1. Generalized Resource Leases & Port Pools (`v0.5.x` — High Priority)
-- **Status:** Planned
+### 1. Generalized Resource Leases & Port Pools (`v0.5.0` — Shipped)
+- **Status:** Completed — see [AGENTS.md §13](../AGENTS.md#13-generalized-resource-leases--port-pools-v050).
 - **Problem:** Shared non-cloneable tools (SDKs, compilers, emulators, physical devices, GPUs) and local server ports (`localhost:8000`, `5173`) collide when parallel workers run inside isolated worktrees. Today workers rely on ad-hoc repo lock files that stall indefinitely when a command hangs or a runner crashes, wasting worker and supervisor turns.
 - **Proposed Design:**
   - Milestone- or board-level resource configuration (alongside **⎇ Worktrees**):

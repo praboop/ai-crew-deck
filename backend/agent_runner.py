@@ -541,6 +541,7 @@ def build_prompt(
     trigger_body: str,
     rules_text: str,
     direct_messages: list[dict[str, Any]] | None = None,
+    leases: list[dict[str, Any]] | None = None,
 ) -> str:
     messages = task.get("messages", [])
     history_lines = []
@@ -593,6 +594,19 @@ def build_prompt(
         ]
         dm_block = "## Direct Messages from Human (Read First)\n" + "\n".join(dm_lines) + "\n\n"
 
+    res_block = ""
+    if leases:
+        r_lines = ["## Allocated Resources"]
+        for lease in leases:
+            env_map = lease.get("env") or {}
+            if env_map:
+                pairs = ", ".join(f"{k}={v}" for k, v in env_map.items())
+                r_lines.append(f"- `{lease['resource_name']}` (port pool): {pairs} *(already set in env)*")
+            else:
+                exp = lease.get("expires_at") or "no expiry"
+                r_lines.append(f"- `{lease['resource_name']}` (exclusive lease, expires: {exp})")
+        res_block = "\n".join(r_lines) + "\n\n"
+
     return (
         f"You are worker `{agent}` operating in workspace `{workspace}` via the `ai-crew-deck` MCP tools.\n"
         f"This invocation is triggered by an outer runner script that handles waiting between turns.\n"
@@ -608,6 +622,7 @@ def build_prompt(
         f"- Review rounds: {task.get('review_rounds', 0)}/{task.get('max_review_rounds', 5)}\n"
         f"- Description:\n{task.get('description', '')}\n\n"
         f"{wt_block}"
+        f"{res_block}"
         f"{checkpoint_block}"
         f"## Trigger ({trigger_kind})\n"
         f"{trigger_body}\n\n"
@@ -685,12 +700,31 @@ class _ActivityStreamer:
         self._thread.join(timeout=2.0)
 
 
+def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
 def invoke_worker_cli(
     args: argparse.Namespace,
     api_base: str,
     task_id: int,
     workspace: Path,
     prompt: str,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[int, bool, list[str]]:
     """Run the configured CLI streaming live output. Returns (returncode, was_interrupted, recent_lines)."""
     needs_file = "{prompt_file}" in args.cmd
@@ -733,9 +767,11 @@ def invoke_worker_cli(
         streamer.start()
         streamer.push(f"[runner] Launching {exe} for task #{task_id}...")
 
+        child_env = {**os.environ, **(extra_env or {})} if extra_env else None
         proc = subprocess.Popen(
             cmd,
             cwd=str(workspace),
+            env=child_env,
             stdin=subprocess.PIPE if use_stdin else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -744,20 +780,43 @@ def invoke_worker_cli(
             errors="replace",
             bufsize=1,
         )
-        if use_stdin and proc.stdin is not None:
-            try:
-                proc.stdin.write(prompt)
-                proc.stdin.close()
-            except OSError:
-                pass
+        timed_out_flag = threading.Event()
+        timeout_sec = max(0, int(getattr(args, "cmd_timeout", 0) or 0))
+        timer: threading.Timer | None = None
+        if timeout_sec > 0:
+            def _on_timeout() -> None:
+                timed_out_flag.set()
+                log("WARN", f"Command timed out after {timeout_sec}s on task #{task_id}; terminating process tree (pid={proc.pid}).")
+                _kill_proc_tree(proc)
 
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            recent_lines.append(line.rstrip("\r\n"))
-            streamer.push(line)
+            timer = threading.Timer(timeout_sec, _on_timeout)
+            timer.daemon = True
+            timer.start()
 
-        rc = proc.wait()
+        try:
+            if use_stdin and proc.stdin is not None:
+                try:
+                    proc.stdin.write(prompt)
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                recent_lines.append(line.rstrip("\r\n"))
+                streamer.push(line)
+
+            rc = proc.wait()
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+        if timed_out_flag.is_set():
+            msg_to = f"[runner] CLI timed out after {timeout_sec}s and was terminated."
+            recent_lines.append(msg_to)
+            streamer.push(msg_to)
+            return 124, False, list(recent_lines)
         streamer.push(f"[runner] CLI exited with code {rc}.")
         level = "INFO" if rc == 0 else "WARN"
         log(level, f"CLI exited with code {rc}")
@@ -1113,6 +1172,64 @@ def process_event(
     else:
         effective_workspace = Path(task["worktree_path"]) if task.get("worktree_path") else workspace
 
+    # Pre-flight acquire required resources BEFORE launching CLI (zero wasted tokens if busy).
+    req_resources = task.get("required_resources") or []
+    acquired_leases: list[dict[str, Any]] = []
+    lease_env: dict[str, str] = {}
+    if req_resources and not args.dry_run:
+        for res_name in req_resources:
+            try:
+                r = client.post(
+                    f"/api/resources/{urllib.parse.quote(res_name, safe='')}/acquire",
+                    json={"agent": args.agent, "task_id": task_id, "note": f"runner {task['task_number']}"},
+                    timeout=10.0,
+                )
+            except Exception as exc:
+                log("WARN", f"Could not acquire resource '{res_name}' for task #{task_id}: {exc}")
+                for prev_l in acquired_leases:
+                    try:
+                        client.post(
+                            f"/api/resources/{urllib.parse.quote(prev_l['resource_name'], safe='')}/release",
+                            json={"agent": args.agent, "task_id": task_id},
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
+                return False, False, None
+            if r.status_code == 409:
+                detail = ""
+                try:
+                    detail = r.json().get("detail", "resource busy")
+                except Exception:
+                    detail = r.text
+                log("INFO", f"Deferring M{task['milestone_number']}/{task['task_number']} (0 tokens spent) — {detail}")
+                for prev_l in acquired_leases:
+                    try:
+                        client.post(
+                            f"/api/resources/{urllib.parse.quote(prev_l['resource_name'], safe='')}/release",
+                            json={"agent": args.agent, "task_id": task_id},
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
+                return False, False, None
+            if r.status_code >= 400:
+                log("ERROR", f"Resource '{res_name}' error ({r.status_code}): {r.text}")
+                for prev_l in acquired_leases:
+                    try:
+                        client.post(
+                            f"/api/resources/{urllib.parse.quote(prev_l['resource_name'], safe='')}/release",
+                            json={"agent": args.agent, "task_id": task_id},
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
+                return False, False, None
+            lease_obj = r.json().get("lease") or {}
+            acquired_leases.append(lease_obj)
+            for k, v in (lease_obj.get("env") or {}).items():
+                lease_env[str(k)] = str(v)
+
     rev_used = task.get("review_rounds", 0)
     rev_max = task.get("max_review_rounds")
     rev_tag = f" | rev {rev_used}/{rev_max}" if rev_max else ""
@@ -1129,11 +1246,27 @@ def process_event(
         trigger_body=trigger_body,
         rules_text=rules_text,
         direct_messages=direct_messages,
+        leases=acquired_leases or None,
     )
     run_counts[task_id] = runs + 1
 
     before_git, before_hashes = _git_dirty_hashes(effective_workspace) if not args.dry_run else ({}, {})
-    rc, interrupted, recent_lines = invoke_worker_cli(args, api_base, task_id, effective_workspace, prompt)
+    try:
+        rc, interrupted, recent_lines = invoke_worker_cli(
+            args, api_base, task_id, effective_workspace, prompt, extra_env=lease_env or None
+        )
+    finally:
+        # Release exclusive leases immediately after CLI exits so nothing stays stuck after a turn.
+        for lease_obj in acquired_leases:
+            if not (lease_obj.get("ports") or lease_obj.get("env")):
+                try:
+                    client.post(
+                        f"/api/resources/{urllib.parse.quote(lease_obj['resource_name'], safe='')}/release",
+                        json={"agent": args.agent, "task_id": task_id},
+                        timeout=5.0,
+                    )
+                except Exception:
+                    pass
     cooldown_info: dict[str, Any] | None = None
 
     if not args.dry_run:
@@ -1336,6 +1469,12 @@ def main() -> int:
         default="",
         help="Comma-separated gitignored relative files to copy when auto-enabling worktrees (e.g. '.env,local.properties').",
     )
+    parser.add_argument(
+        "--cmd-timeout",
+        type=int,
+        default=0,
+        help="Optional per-invocation timeout in seconds (0 = unlimited). Kills hung child process trees and checkpoints on_hold.",
+    )
     args = parser.parse_args()
 
     if not args.cmd:
@@ -1495,6 +1634,7 @@ def _run_main_loop(
         pending_cooldown: dict[str, Any] | None = None
         current_task_id: int | None = None
         pending_direct: list[dict[str, Any]] = []
+        deferred_for_resources: set[int] = set()
 
         if _wait_while_agent_paused(client, args.agent):
             board = client.get("/api/board", timeout=15.0).json()
@@ -1764,6 +1904,25 @@ def _run_main_loop(
                 pending_direct.append(dm)
                 log("INFO", f"Direct message queued for next turn from {dm.get('from_agent', 'human')}: {str(dm.get('body', ''))[:160]}")
             messages = data.get("messages", [])
+            if not messages and deferred_for_resources and not _is_agent_paused(client, args.agent):
+                ran_w, intr_w, cd_w, cur_w = _scan_and_process_queued(
+                    client,
+                    args,
+                    api_base,
+                    workspace,
+                    rules_text=rules_text,
+                    run_counts=run_counts,
+                    handled_task_ids=handled_task_ids_on_boot,
+                )
+                if ran_w:
+                    deferred_for_resources.clear()
+                    current_task_id = cur_w
+                if cd_w:
+                    pending_cooldown = cd_w
+                if intr_w:
+                    return 0
+                if ran_w and args.once and not cd_w:
+                    return 0
             for msg in messages:
                 kind = msg.get("kind", "")
                 tid = msg["task_id"]
@@ -1798,6 +1957,11 @@ def _run_main_loop(
                         )
                         if ran:
                             pending_direct.clear()
+                            deferred_for_resources.discard(tid)
+                        elif not interrupted and not cooldown_info:
+                            t_chk = fetch_task_detail(client, tid, args.agent)
+                            if t_chk.get("required_resources"):
+                                deferred_for_resources.add(tid)
                     except KeyboardInterrupt:
                         log("INFO", "Stopped.")
                         return 0

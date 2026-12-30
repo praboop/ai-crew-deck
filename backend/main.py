@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -53,7 +53,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="AICrewDeck API",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -97,6 +97,7 @@ class TaskCreate(BaseModel):
     assigned_agent: str | None = None
     initial_status: Literal["backlog", "todo"] = "todo"
     capability_tags: str | list[str] | None = None
+    required_resources: str | list[str] | None = None
 
 
 class ActivityPostRequest(BaseModel):
@@ -118,6 +119,38 @@ class TaskUpdateRequest(BaseModel):
     description: str | None = None
     capability_tags: str | list[str] | None = None
     assigned_agent: str | None = None
+    required_resources: str | list[str] | None = None
+
+
+class ResourceUpsertRequest(BaseModel):
+    kind: Literal["lease", "port_pool"] = "lease"
+    capacity: int = Field(1, ge=1)
+    ttl_seconds: int = Field(900, ge=0, le=86400)
+    port_start: int | None = Field(None, ge=1024, le=65535)
+    port_end: int | None = Field(None, ge=1024, le=65535)
+    ports_per_lease: int = Field(2, ge=1, le=20)
+    env_var_names: str | list[str] | None = None
+    description: str = ""
+
+
+class ResourceAcquireRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    task_id: int | None = Field(None, ge=1)
+    note: str = ""
+    ttl_seconds: int | None = Field(None, ge=0, le=86400)
+
+
+class ResourceReleaseRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    task_id: int | None = Field(None, ge=1)
+    lease_id: int | None = Field(None, ge=1)
+    force: bool = False
+
+
+class ResourceHeartbeatRequest(BaseModel):
+    agent: str = Field(..., min_length=1)
+    task_id: int | None = Field(None, ge=1)
+    ttl_seconds: int | None = Field(None, ge=0, le=86400)
 
 
 class ActivateTaskRequest(BaseModel):
@@ -307,7 +340,7 @@ def _attach_review_meta(payload: dict[str, Any], task: dict[str, Any]) -> dict[s
 def health():
     return {
         "ok": True,
-        "version": "0.4.0",
+        "version": "0.5.0",
         "rules_version": db.get_rules_version(),
         "license": "MIT",
         "repo_url": "https://github.com/praboop/ai-crew-deck",
@@ -315,6 +348,14 @@ def health():
 
 
 PRESENCE_GRACE_SECONDS = 3.0
+
+
+def _broadcast_resources_updated(*, wake_waiters: bool = False) -> list[dict[str, Any]]:
+    resources = db.list_resources()
+    hub.broadcast("resources_updated", {"resources": resources})
+    if wake_waiters:
+        hub.notify_all()
+    return resources
 
 
 def _broadcast_agent_presence(name: str) -> None:
@@ -523,6 +564,8 @@ async def agent_presence_stream(request: Request, name: str):
                         await asyncio.sleep(PRESENCE_GRACE_SECONDS)
                         if not hub.shutting_down and hub.finish_presence_grace(target):
                             _broadcast_agent_presence(target)
+                            if db.release_agent_leases(target) > 0:
+                                _broadcast_resources_updated(wake_waiters=True)
                     except asyncio.CancelledError:
                         pass
 
@@ -1002,6 +1045,103 @@ def list_tasks(
     return _attach_rules_status({"tasks": tasks}, agent or assigned_agent)
 
 
+@app.get("/api/resources")
+def list_resources():
+    return {"resources": db.list_resources()}
+
+
+@app.put("/api/resources/{name}")
+def upsert_resource(name: str, payload: ResourceUpsertRequest):
+    try:
+        resource = db.upsert_resource(
+            name=name,
+            kind=payload.kind,
+            capacity=payload.capacity,
+            ttl_seconds=payload.ttl_seconds,
+            port_start=payload.port_start,
+            port_end=payload.port_end,
+            ports_per_lease=payload.ports_per_lease,
+            env_var_names=payload.env_var_names,
+            description=payload.description,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _broadcast_resources_updated(wake_waiters=True)
+    return {"resource": resource}
+
+
+@app.delete("/api/resources/{name}")
+def delete_resource(name: str):
+    try:
+        removed = db.delete_resource(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Resource '{name}' not found")
+    _broadcast_resources_updated(wake_waiters=True)
+    return {"ok": True, "name": name}
+
+
+@app.post("/api/resources/{name}/acquire")
+def acquire_resource(name: str, payload: ResourceAcquireRequest):
+    try:
+        lease = db.acquire_resource(
+            name=name,
+            agent=payload.agent,
+            task_id=payload.task_id,
+            note=payload.note,
+            ttl_seconds=payload.ttl_seconds,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except db.ResourceBusyError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": exc.detail,
+                "resource_busy": True,
+                "resource_name": exc.resource_name,
+                "holders": exc.holders,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _broadcast_resources_updated()
+    return {"lease": lease}
+
+
+@app.post("/api/resources/{name}/release")
+def release_resource(name: str, payload: ResourceReleaseRequest):
+    try:
+        count = db.release_resource(
+            name=name,
+            agent=payload.agent,
+            task_id=payload.task_id,
+            lease_id=payload.lease_id,
+            force=payload.force,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if count > 0:
+        _broadcast_resources_updated(wake_waiters=True)
+    return {"ok": True, "released": count}
+
+
+@app.post("/api/resources/{name}/heartbeat")
+def heartbeat_resource(name: str, payload: ResourceHeartbeatRequest):
+    lease = db.heartbeat_resource(
+        name=name,
+        agent=payload.agent,
+        task_id=payload.task_id,
+        ttl_seconds=payload.ttl_seconds,
+    )
+    if lease is None:
+        raise HTTPException(status_code=404, detail="No active lease found to renew")
+    return {"lease": lease}
+
+
 @app.post("/api/tasks", status_code=201)
 def create_task(payload: TaskCreate):
     try:
@@ -1015,6 +1155,7 @@ def create_task(payload: TaskCreate):
             assigned_agent=payload.assigned_agent,
             initial_status=payload.initial_status,
             capability_tags=payload.capability_tags,
+            required_resources=payload.required_resources,
         )
     except Exception as exc:
         if "UNIQUE constraint failed" in str(exc):
@@ -1045,6 +1186,7 @@ def update_task(task_id: int, payload: TaskUpdateRequest):
             description=payload.description,
             capability_tags=payload.capability_tags,
             assigned_agent=payload.assigned_agent,
+            required_resources=payload.required_resources,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1110,6 +1252,8 @@ def save_checkpoint(task_id: int, payload: CheckpointRequest):
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    if payload.set_on_hold:
+        _broadcast_resources_updated(wake_waiters=True)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     if msg is not None:
         hub.notify_message(msg["to_agent"], task["id"])
@@ -1153,6 +1297,7 @@ def report_quota_exhausted(task_id: int, payload: QuotaExhaustedRequest):
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    _broadcast_resources_updated(wake_waiters=True)
     hub.broadcast("agent_updated", {"agent": agent})
     hub.broadcast("task_updated", {"task": task, "message": msg})
     if msg is not None:
@@ -1171,6 +1316,7 @@ def get_task(task_id: int, agent: str | None = None):
     task = db.get_task_detail(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    task["leases"] = db.get_task_leases(task_id)
     return _attach_rules_status(task, agent)
 
 
@@ -1185,6 +1331,16 @@ def claim_task(task_id: int, payload: ClaimRequest):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except db.AgentPausedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except db.ResourceBusyError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": exc.detail,
+                "resource_busy": True,
+                "resource_name": exc.resource_name,
+                "holders": exc.holders,
+            },
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1195,7 +1351,9 @@ def claim_task(task_id: int, payload: ClaimRequest):
         try:
             task, _ = _ensure_task_worktree(task_id)
         except (ValueError, worktrees.WorktreeError) as exc:
-            # Revert status so task isn't stuck in_progress without its isolated worktree.
+            # Revert status & release any acquired task leases so nothing leaks.
+            db.release_task_leases(task_id)
+            _broadcast_resources_updated(wake_waiters=True)
             if prior_status:
                 with db.get_conn() as conn:
                     conn.execute(
@@ -1212,9 +1370,13 @@ def claim_task(task_id: int, payload: ClaimRequest):
             )
             raise HTTPException(status_code=409, detail=f"worktree_create failed: {exc}") from exc
 
+    leases = db.get_task_leases(task_id)
+    task["leases"] = leases
+    if leases:
+        _broadcast_resources_updated()
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
-    return _attach_rules_status({"task": task, "message": msg}, payload.agent)
+    return _attach_rules_status({"task": task, "message": msg, "leases": leases}, payload.agent)
 
 
 @app.post("/api/tasks/{task_id}/review")
@@ -1308,6 +1470,7 @@ def approve_task(task_id: int, payload: ApproveRequest):
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    _broadcast_resources_updated(wake_waiters=True)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
     out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)
@@ -1332,6 +1495,8 @@ def update_status(task_id: int, payload: StatusUpdateRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if payload.status in ("done", "failed", "on_hold"):
+        _broadcast_resources_updated(wake_waiters=True)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
     return _attach_rules_status({"task": task, "message": msg}, payload.agent)
@@ -1352,6 +1517,7 @@ def complete_task(task_id: int, payload: CompleteRequest):
     except PermissionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    _broadcast_resources_updated(wake_waiters=True)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
     out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)

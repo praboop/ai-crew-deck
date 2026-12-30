@@ -46,7 +46,8 @@ Running multiple AI agents by hand quickly breaks down in practice:
 - **Attention Bell & Direct Messages** — Get instant badge counts, browser-tab alerts, and toast notifications whenever an agent needs you, jump straight to the message to reply, or send direct notes to any agent outside task threads. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **About & Selective Maintenance Reset** — Clear only what you choose (tasks, direct messages, agents, rules, or settings) from the `⚙` maintenance modal, with smart warnings when tasks are unfinished or milestone docs haven't been synced yet. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **Duration Badges & Flow Diagrams** — View active/total durations on every task and open an interactive sequence diagram (with PlantUML export) to inspect turn timing and bottlenecks. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
-- **Standard MCP Integration** — Connect any MCP-compatible supervisor or worker through a single shared server exposing all board, quota, review, and worktree tools. → [AGENTS.md §12](AGENTS.md#12-mcp-server-backendmcp_serverpy)
+- **Resource Leases & Port Pools** — Define shared exclusive locks (SDKs, devices, compilers) and unique port pools for parallel worktrees; tasks wait silently until resources are free, ports are injected automatically, crashed owners auto-release in seconds, and hung commands can be stopped with `--cmd-timeout`. → [AGENTS.md §13](AGENTS.md#13-generalized-resource-leases--port-pools-v050)
+- **Standard MCP Integration** — Connect any MCP-compatible supervisor or worker through a single shared server exposing all board, quota, review, worktree, and resource tools. → [AGENTS.md §12](AGENTS.md#12-mcp-server-backendmcp_serverpy)
 
 ## Quick Start
 
@@ -188,7 +189,7 @@ copilot mcp add ai-crew-deck `
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Health check with version (`0.4.0`), license, and repository URL |
+| `GET` | `/api/health` | Health check with version (`0.5.0`), license, and repository URL |
 | `GET` | `/api/board` | Full board (milestones → tasks → messages, counts, rules, settings, agents, `direct_messages`, `docs_synced`) |
 | `GET` | `/api/events` | SSE real-time stream for the UI |
 | `POST` | `/api/agents/register` | Handshake: register agent + optional profile defaults + return live rules |
@@ -229,6 +230,8 @@ copilot mcp add ai-crew-deck `
 | `GET` | `/api/inbox` | Read/long-poll agent inbox (`?agent=supervisor&since_id=0&wait=60`, includes unread `direct_messages`) |
 | `GET` / `POST` | `/api/messages/direct` | List or send out-of-band `human ↔ agent` direct messages |
 | `POST` | `/api/messages/direct/read` | Mark direct messages as read (`ids` or `to_agent`) |
+| `GET` / `PUT` / `DELETE` | `/api/resources` · `/api/resources/{name}` | List, create/update, or delete exclusive leases & port pools |
+| `POST` | `/api/resources/{name}/acquire` · `/release` · `/heartbeat` | Acquire/renew, release (or force-release), or heartbeat a resource lease |
 | `POST` | `/api/board/reset` | Selectively clear `tasks`, `direct_messages`, `agents`, `rules`, and/or `settings` |
 
 Posting `kind: "question"` auto-sets `needs_info`; `answer` returns to `in_progress`; `review_request` auto-sets `in_review`; `review_feedback` auto-sets `changes_requested`.
