@@ -2558,6 +2558,7 @@ function AgentStrip({
   togglingAgentPause,
   onEditAgent,
   onTogglePause,
+  onStartRunner,
   onMessageAgent,
   onOpenConsole,
 }) {
@@ -2592,7 +2593,9 @@ function AgentStrip({
   };
 
   const renderPopoverRow = (a) => {
-    const presence = getAgentPresence(a, nowMs, runnerInfoFor(a.name));
+    const rInfo = runnerInfoFor(a.name);
+    const presence = getAgentPresence(a, nowMs, rInfo);
+    const canStartHere = rInfo.configured && !rInfo.running && !a.presence_connected && onStartRunner;
     const qStatus = a.quota_status || "ok";
     return (
       <div key={a.name} className="agent-popover-row">
@@ -2641,16 +2644,28 @@ function AgentStrip({
           >
             💬
           </button>
-          <button
-            type="button"
-            className={`icon-btn ${a.paused ? "has-alert" : ""}`}
-            style={{ padding: "3px 6px", fontSize: 11 }}
-            disabled={!!togglingAgentPause[a.name]}
-            title={a.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
-            onClick={() => onTogglePause(a)}
-          >
-            {a.paused ? "▶" : "⏸"}
-          </button>
+          {canStartHere ? (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ padding: "3px 6px", fontSize: 11, color: "var(--done)" }}
+              title={`Start managed runner for ${a.name}`}
+              onClick={() => onStartRunner(a.name)}
+            >
+              ▶
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`icon-btn ${a.paused ? "has-alert" : ""}`}
+              style={{ padding: "3px 6px", fontSize: 11 }}
+              disabled={!!togglingAgentPause[a.name]}
+              title={a.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
+              onClick={() => onTogglePause(a)}
+            >
+              {a.paused ? "▶" : "⏸"}
+            </button>
+          )}
         </div>
       </div>
     );
@@ -2660,7 +2675,9 @@ function AgentStrip({
     <div className="cockpit-agents-bar">
       <span className="agents-strip-label">Agents</span>
       {visible.map((a) => {
-        const presence = getAgentPresence(a, nowMs, runnerInfoFor(a.name));
+        const rInfo = runnerInfoFor(a.name);
+        const presence = getAgentPresence(a, nowMs, rInfo);
+        const canStartHere = rInfo.configured && !rInfo.running && !a.presence_connected && onStartRunner;
         const qStatus = a.quota_status || "ok";
         const untilShort = formatUntilShort(a.unavailable_until, nowMs);
         const tooltip = `${presence.label} · ${a.role}${a.model ? ` · ${a.model}` : ""}${a.tier ? ` (${a.tier})` : ""} · rules v${a.rules_version_seen}${a.rules_up_to_date ? " ✓" : " (update pending)"} · quota: ${qStatus}${a.quota_pct != null ? ` ${a.quota_pct}%` : ""}${untilShort ? ` until ${untilShort}` : ""}${a.paused ? " · paused" : ""}${a.profile_overridden ? " · custom override" : ""}\nClick to edit profile & quota`;
@@ -2697,22 +2714,35 @@ function AgentStrip({
             >
               💬
             </button>
-            <button
-              type="button"
-              className={`agent-pause-btn ${a.paused ? "paused" : ""}`}
-              disabled={!!togglingAgentPause[a.name]}
-              onClick={() => onTogglePause(a)}
-              title={
-                a.paused
-                  ? `Resume ${a.name}`
-                  : a.role === "supervisor"
-                    ? `Pause ${a.name} (stops new activations & takeovers)`
-                    : `Pause ${a.name} after current task finishes`
-              }
-              aria-label={a.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
-            >
-              {a.paused ? "▶" : "⏸"}
-            </button>
+            {canStartHere ? (
+              <button
+                type="button"
+                className="agent-pause-btn"
+                style={{ color: "var(--done)" }}
+                onClick={() => onStartRunner(a.name)}
+                title={`Start managed runner for ${a.name}`}
+                aria-label={`Start ${a.name}`}
+              >
+                ▶
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={`agent-pause-btn ${a.paused ? "paused" : ""}`}
+                disabled={!!togglingAgentPause[a.name]}
+                onClick={() => onTogglePause(a)}
+                title={
+                  a.paused
+                    ? `Resume ${a.name}`
+                    : a.role === "supervisor"
+                      ? `Pause ${a.name} (stops new activations & takeovers)`
+                      : `Pause ${a.name} after current task finishes`
+                }
+                aria-label={a.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
+              >
+                {a.paused ? "▶" : "⏸"}
+              </button>
+            )}
           </div>
         );
       })}
@@ -5182,6 +5212,17 @@ export default function App() {
         togglingAgentPause={togglingAgentPause}
         onEditAgent={setEditingAgent}
         onTogglePause={handleToggleAgentPause}
+        onStartRunner={async (name) => {
+          try {
+            await startRunner(name);
+            const rn = await fetchRunners();
+            if (rn.runners) setRunnerConfigs(rn.runners);
+            if (rn.statuses) setRunnerStatuses(rn.statuses);
+            setError("");
+          } catch (err) {
+            setError(err.message);
+          }
+        }}
         onMessageAgent={(name) => {
           setInboxRecipient(name);
           setInboxInitTab("direct");
