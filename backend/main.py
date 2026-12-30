@@ -364,6 +364,11 @@ def _broadcast_resources_updated(*, wake_waiters: bool = False) -> list[dict[str
     return resources
 
 
+def _auto_close_task_threads(task_id: int) -> None:
+    for st in db.close_task_threads(task_id, agent="board"):
+        hub.broadcast("thread_updated", {"thread_key": st["thread_key"], "state": st})
+
+
 def _broadcast_agent_presence(name: str) -> None:
     for agent in db.list_agents():
         if agent.get("name") == name:
@@ -1516,6 +1521,7 @@ def approve_task(task_id: int, payload: ApproveRequest):
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     _broadcast_resources_updated(wake_waiters=True)
+    _auto_close_task_threads(task_id)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
     out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)
@@ -1542,6 +1548,8 @@ def update_status(task_id: int, payload: StatusUpdateRequest):
 
     if payload.status in ("done", "failed", "on_hold"):
         _broadcast_resources_updated(wake_waiters=True)
+    if payload.status in ("done", "failed"):
+        _auto_close_task_threads(task_id)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
     return _attach_rules_status({"task": task, "message": msg}, payload.agent)
@@ -1563,6 +1571,7 @@ def complete_task(task_id: int, payload: CompleteRequest):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     _broadcast_resources_updated(wake_waiters=True)
+    _auto_close_task_threads(task_id)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
     out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)

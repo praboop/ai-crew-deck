@@ -2914,6 +2914,42 @@ def _list_thread_states_conn(conn: sqlite3.Connection) -> dict[str, dict[str, An
     return {r["thread_key"]: _row_to_dict(r) for r in rows}
 
 
+def close_task_threads(task_id: int, agent: str = "board") -> list[dict[str, Any]]:
+    """Auto-close all open human escalation threads belonging to a completed/failed task."""
+    now = utc_now()
+    closed: list[dict[str, Any]] = []
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id FROM messages WHERE task_id = ? AND to_agent = 'human' AND from_agent != 'human'",
+            (task_id,),
+        ).fetchall()
+        for r in rows:
+            t_key = f"task:{task_id}:{r['id']}"
+            existing = conn.execute(
+                "SELECT status FROM message_threads WHERE thread_key = ?", (t_key,)
+            ).fetchone()
+            if existing and existing["status"] == "closed":
+                continue
+            conn.execute(
+                """
+                INSERT INTO message_threads (thread_key, status, closed_by, closed_at, updated_at)
+                VALUES (?, 'closed', ?, ?, ?)
+                ON CONFLICT(thread_key) DO UPDATE SET
+                    status = 'closed',
+                    closed_by = excluded.closed_by,
+                    closed_at = excluded.closed_at,
+                    updated_at = excluded.updated_at
+                """,
+                (t_key, agent, now, now),
+            )
+            st_row = conn.execute(
+                "SELECT * FROM message_threads WHERE thread_key = ?", (t_key,)
+            ).fetchone()
+            if st_row:
+                closed.append(_row_to_dict(st_row))
+    return closed
+
+
 def set_thread_status(thread_key: str, *, status: str, agent: str) -> dict[str, Any]:
     clean_key = (thread_key or "").strip()
     clean_agent = (agent or "").strip() or "human"

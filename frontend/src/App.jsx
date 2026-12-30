@@ -2778,6 +2778,8 @@ function InboxDrawer({
   const [taskReplyText, setTaskReplyText] = useState("");
   const [sending, setSending] = useState(false);
   const [sendingTask, setSendingTask] = useState(false);
+  const [closedLimit, setClosedLimit] = useState(20);
+  const [clearingResolved, setClearingResolved] = useState(false);
   const composeRef = useRef(null);
 
   useEffect(() => {
@@ -2866,7 +2868,30 @@ function InboxDrawer({
     dmThreads.filter((t) => t.isClosed).length;
   const needsActionCount = attentionItems.filter((item) => item.type !== "direct").length;
 
-  const visibleEntries = useMemo(() => {
+  const resolvedOpenKeys = useMemo(() => {
+    const keys = [];
+    for (const t of taskThreads || []) {
+      if (!t.isClosed && t.answered) keys.push(t.threadKey);
+    }
+    for (const dt of dmThreads) {
+      if (!dt.isClosed && dt.root.read_at && dt.replies.every((r) => !!r.read_at)) {
+        keys.push(dt.threadKey);
+      }
+    }
+    return keys;
+  }, [taskThreads, dmThreads]);
+
+  async function handleClearResolved() {
+    if (!resolvedOpenKeys.length || clearingResolved) return;
+    setClearingResolved(true);
+    try {
+      await Promise.all(resolvedOpenKeys.map((k) => onCloseThread(k)));
+    } finally {
+      setClearingResolved(false);
+    }
+  }
+
+  const allVisibleEntries = useMemo(() => {
     const out = [];
     if (filter === "action") {
       for (const t of taskThreads || []) {
@@ -2886,6 +2911,7 @@ function InboxDrawer({
       for (const dt of dmThreads) {
         if (dt.isClosed) out.push(dt);
       }
+      return out.sort((a, b) => b.ts - a.ts);
     } else {
       for (const t of taskThreads || []) {
         if (!t.isClosed) {
@@ -2901,6 +2927,9 @@ function InboxDrawer({
     }
     return out.sort((a, b) => a.ts - b.ts);
   }, [filter, taskThreads, dmThreads, nonDirectAttention]);
+
+  const hiddenClosedCount = filter === "closed" ? Math.max(0, allVisibleEntries.length - closedLimit) : 0;
+  const visibleEntries = filter === "closed" ? allVisibleEntries.slice(0, closedLimit) : allVisibleEntries;
 
   function startReplyDm(dm) {
     setReplyTo(dm);
@@ -2970,6 +2999,18 @@ function InboxDrawer({
           <button type="button" className={`rules-tab ${filter === "closed" ? "active" : ""}`} onClick={() => setFilter("closed")}>
             Closed {closedCount > 0 ? `(${closedCount})` : ""}
           </button>
+          {filter === "open" && resolvedOpenKeys.length > 0 && (
+            <button
+              type="button"
+              className="tiny-link-btn"
+              style={{ marginLeft: "auto", padding: "0 4px" }}
+              disabled={clearingResolved}
+              onClick={handleClearResolved}
+              title="Close all open threads that are already replied to or read"
+            >
+              {clearingResolved ? "Clearing..." : `Clear resolved (${resolvedOpenKeys.length})`}
+            </button>
+          )}
         </div>
 
         <div className="drawer-body">
@@ -3202,6 +3243,16 @@ function InboxDrawer({
                 </div>
               );
             })
+          )}
+          {hiddenClosedCount > 0 && (
+            <button
+              type="button"
+              className="btn"
+              style={{ width: "100%", marginTop: 4, fontSize: 12 }}
+              onClick={() => setClosedLimit((n) => n + 20)}
+            >
+              Show more (+{hiddenClosedCount})
+            </button>
           )}
         </div>
 
