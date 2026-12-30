@@ -1337,6 +1337,7 @@ function AgentProfileModal({
   agent,
   runnerConfig,
   runnerStatus,
+  autoExpandRunner = false,
   onClose,
   onSaved,
   onRemoved,
@@ -1357,7 +1358,7 @@ function AgentProfileModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const [runnerOpen, setRunnerOpen] = useState(() => !!(runnerConfig?.cmd || runnerConfig?.workspace));
+  const [runnerOpen, setRunnerOpen] = useState(() => autoExpandRunner || !!(runnerConfig?.cmd || runnerConfig?.workspace));
   const [rcForm, setRcForm] = useState(() => ({
     workspace: runnerConfig?.workspace || "",
     cmd: runnerConfig?.cmd || "",
@@ -1368,7 +1369,11 @@ function AgentProfileModal({
     no_worktrees: !!runnerConfig?.no_worktrees,
     auto_start: !!runnerConfig?.auto_start,
   }));
-  const [rcNotice, setRcNotice] = useState("");
+  const [rcNotice, setRcNotice] = useState(() =>
+    autoExpandRunner && !(runnerConfig?.cmd && runnerConfig?.workspace)
+      ? "Create a runner launch config (workspace & CLI command) before starting."
+      : ""
+  );
   const [rcBusy, setRcBusy] = useState(false);
 
   async function handleSaveRunner() {
@@ -2595,7 +2600,7 @@ function AgentStrip({
   const renderPopoverRow = (a) => {
     const rInfo = runnerInfoFor(a.name);
     const presence = getAgentPresence(a, nowMs, rInfo);
-    const canStartHere = rInfo.configured && !rInfo.running && !a.presence_connected && onStartRunner;
+    const canStartHere = !rInfo.running && !a.presence_connected && onStartRunner;
     const qStatus = a.quota_status || "ok";
     return (
       <div key={a.name} className="agent-popover-row">
@@ -2648,8 +2653,8 @@ function AgentStrip({
             <button
               type="button"
               className="icon-btn"
-              style={{ padding: "3px 6px", fontSize: 11, color: "var(--done)" }}
-              title={`Start managed runner for ${a.name}`}
+              style={{ padding: "3px 6px", fontSize: 11, color: rInfo.configured ? "var(--done)" : "var(--waiting)" }}
+              title={rInfo.configured ? `Start managed runner for ${a.name}` : `Configure runner launch command for ${a.name}`}
               onClick={() => onStartRunner(a.name)}
             >
               ▶
@@ -2677,7 +2682,7 @@ function AgentStrip({
       {visible.map((a) => {
         const rInfo = runnerInfoFor(a.name);
         const presence = getAgentPresence(a, nowMs, rInfo);
-        const canStartHere = rInfo.configured && !rInfo.running && !a.presence_connected && onStartRunner;
+        const canStartHere = !rInfo.running && !a.presence_connected && onStartRunner;
         const qStatus = a.quota_status || "ok";
         const untilShort = formatUntilShort(a.unavailable_until, nowMs);
         const tooltip = `${presence.label} · ${a.role}${a.model ? ` · ${a.model}` : ""}${a.tier ? ` (${a.tier})` : ""} · rules v${a.rules_version_seen}${a.rules_up_to_date ? " ✓" : " (update pending)"} · quota: ${qStatus}${a.quota_pct != null ? ` ${a.quota_pct}%` : ""}${untilShort ? ` until ${untilShort}` : ""}${a.paused ? " · paused" : ""}${a.profile_overridden ? " · custom override" : ""}\nClick to edit profile & quota`;
@@ -2718,10 +2723,10 @@ function AgentStrip({
               <button
                 type="button"
                 className="agent-pause-btn"
-                style={{ color: "var(--done)" }}
+                style={{ color: rInfo.configured ? "var(--done)" : "var(--waiting)" }}
                 onClick={() => onStartRunner(a.name)}
-                title={`Start managed runner for ${a.name}`}
-                aria-label={`Start ${a.name}`}
+                title={rInfo.configured ? `Start managed runner for ${a.name}` : `Configure runner launch command for ${a.name}`}
+                aria-label={rInfo.configured ? `Start ${a.name}` : `Configure ${a.name}`}
               >
                 ▶
               </button>
@@ -4456,6 +4461,7 @@ export default function App() {
   const [inboxInitTab, setInboxInitTab] = useState("attention");
   const [inboxRecipient, setInboxRecipient] = useState("");
   const [editingAgent, setEditingAgent] = useState(null);
+  const [editingAutoExpandRunner, setEditingAutoExpandRunner] = useState(false);
   const [worktreeMilestone, setWorktreeMilestone] = useState(null);
   const [flowTaskId, setFlowTaskId] = useState(null);
   const [highlightMsgId, setHighlightMsgId] = useState(null);
@@ -5210,9 +5216,21 @@ export default function App() {
         runnerStatuses={runnerStatuses}
         nowMs={nowMs}
         togglingAgentPause={togglingAgentPause}
-        onEditAgent={setEditingAgent}
+        onEditAgent={(a) => {
+          setEditingAutoExpandRunner(false);
+          setEditingAgent(a);
+        }}
         onTogglePause={handleToggleAgentPause}
         onStartRunner={async (name) => {
+          const hasCfg = runnerConfigs.some((rc) => rc.agent_name === name && rc.workspace && rc.cmd);
+          if (!hasCfg) {
+            const target = agents.find((a) => a.name === name);
+            if (target) {
+              setEditingAutoExpandRunner(true);
+              setEditingAgent(target);
+            }
+            return;
+          }
           try {
             await startRunner(name);
             const rn = await fetchRunners();
@@ -5596,7 +5614,11 @@ export default function App() {
           agent={editingAgent}
           runnerConfig={runnerConfigs.find((rc) => rc.agent_name === editingAgent.name) || null}
           runnerStatus={runnerStatuses[editingAgent.name] || null}
-          onClose={() => setEditingAgent(null)}
+          autoExpandRunner={editingAutoExpandRunner}
+          onClose={() => {
+            setEditingAgent(null);
+            setEditingAutoExpandRunner(false);
+          }}
           onRunnersChanged={async () => {
             const rn = await fetchRunners();
             if (rn.runners) setRunnerConfigs(rn.runners);
