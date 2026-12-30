@@ -47,9 +47,13 @@ Tracked enhancements for future releases. Completed features are documented in [
   - Safeguards for long/noisy output: ring buffer cap (`300–500` lines, optional rotated temp file download), per-line truncation (`~2,000` chars with `… [truncated]`), ANSI escape / `\r` progress-bar cleanup, and batched SSE flushes (`~300–500ms`).
   - Pairs naturally with #3 (`--role supervisor`): works automatically for any agent launched through `agent_runner.py`.
 
+### 5. Managed Crew Launcher (`runner_configs`) (`v0.5.0` — Shipped)
+- **Status:** Completed — see [AGENTS.md §15](../AGENTS.md#15-managed-crew-launcher-runner_configs).
+- Saved per-agent runner launch configs with 1-click `Start Crew` / `Stop Crew`, per-agent `▶` / `■` controls, optional `auto_start`, and integrated `>_` live console capture.
+
 ## Deferred / Parked
 
-### 5. Event-Driven Triage / "Scrum Master" Agent
+### 6. Event-Driven Triage / "Scrum Master" Agent
 - **Status:** Deferred (parked for now)
 - **Rationale:** Routine monitoring (counting completed tasks, rotating supervisor sessions, checking heartbeats/SSE disconnects, expiring leases) belongs in deterministic backend/runner code (#1–#4 above), **not** an always-on LLM loop.
 - **Where an LLM triage role *might* help later:** Only as an **exception-triggered** helper (not polling!) for ambiguous escalations—summarizing stalled milestones for the human, suggesting task splits, or flagging scope conflicts in incoming human direct messages.

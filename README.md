@@ -36,14 +36,14 @@ Running multiple AI agents by hand quickly breaks down in practice:
 - **Enforced Review Loop** — Workers submit completed work for review; the supervisor reviews and approves tasks to done (with optional human override), and a configurable round limit escalates stuck loops to you. → [AGENTS.md §2](AGENTS.md#2-task-lifecycle--enforced-review-loop) · [State Diagram](docs/architecture.md#2-task-lifecycle-state-diagram)
 - **Backlog Queue & Continuous Execution** — Queue an entire milestone upfront so workers tackle tasks in order, and swap in a fresh supervisor session at any time without losing context. → [AGENTS.md §3](AGENTS.md#3-backlog-queue-relevance-checks--sticky-supervisor-loop)
 - **Self-Improving Rules & Approvals** — Edit collaboration rules live in the UI and review/approve agent-proposed rule updates backed by evidence from past tasks. → [AGENTS.md §4](AGENTS.md#4-dynamic-protocol-rules--contract-proposals)
-- **Agent Profiles, Presence & Metrics** — See which agents are actually online at a glance, edit their model/tier/capabilities, and let supervisors route tasks using real historical performance (avoiding sending complex work to lower-tier workers). → [AGENTS.md §5](AGENTS.md#5-agent-profiles-live-presence-dots--performance-metrics)
-- **Zero-Idle CLI Runner** — Keep any CLI worker (Antigravity, Copilot, Claude, Codex, etc.) listening continuously with live output streaming in the UI and zero wasted tokens while waiting. → [AGENTS.md §6](AGENTS.md#6-persistent-cli-runner-backendagent_runnerpy)
+- **Agent Profiles, Live Presence & Metrics** — See online/offline state in ~3 seconds via lightweight zero-token SSE presence, edit model/tier/capabilities, keep top-bar order sticky (supervisors first), and route tasks using real historical performance. → [AGENTS.md §5](AGENTS.md#5-agent-profiles-live-presence-dots--performance-metrics)
+- **Zero-Idle CLI Runner & Live Console (`>_`)** — Keep any CLI worker or rotating supervisor listening continuously with zero idle tokens, `--cmd-timeout` hang protection, and a browser **Live Console** (`Structured | Raw`, pinned latest status, ANSI cleanup). → [AGENTS.md §6](AGENTS.md#6-persistent-cli-runner-backendagent_runnerpy)
 - **Automatic Checkpoints & Recovery** — Interrupted or crashed tasks pause safely with modified file tracking so workers or supervisors can pick up right where they left off. → [AGENTS.md §7](AGENTS.md#7-checkpoints--on_hold-recovery)
 - **Board & Per-Agent Pause / Resume** — Pause the entire board or just one agent (workers finish their current task then hold and resync on resume; paused supervisors stop dispatching new tasks while workers continue). → [AGENTS.md §8](AGENTS.md#8-graceful-pause--resume-board--per-agent)
 - **Quota Resilience & Recovery** — Detect quota exhaustion, keep alerts deduplicated to one message per outage, require a supervisor action ack, respect exact retry timestamps, and probe lightly with `ping → pong` until healthy (or let you resume/reassign in one click). → [AGENTS.md §9](AGENTS.md#9-quota-exhaustion-deduplicated-alerts--ping--pong-probe-recovery)
 - **Isolated Parallel Git Worktrees** — Automatically give each task its own sibling folder and branch so multiple workers can build in parallel, then rebase, fast-forward merge, and clean up on approval (alerting the supervisor on conflicts). → [AGENTS.md §10](AGENTS.md#10-managed-per-task-git-worktrees) · [Sequence Diagram](docs/architecture.md#3-parallel-per-task-worktree--merge-sequence)
 - **Master–Detail Cockpit UI & Multi-Agent Grid** — Keep active tasks pinned in a clean side-by-side workspace with completed work collapsed, switch between single focus and a responsive grid when multiple tasks run at once, and persist your view preferences locally. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
-- **Attention Bell & Direct Messages** — Get instant badge counts, browser-tab alerts, and toast notifications whenever an agent needs you, jump straight to the message to reply, or send direct notes to any agent outside task threads. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **Unified Threaded Messages (`🔔`)** — Track task escalations and `human ↔ agent` direct messages together in one closable-thread drawer (`Open | Needs Action | Closed`) with `#id` / `DM #id` labels, inline replies, `Clear resolved`, delete for queued notes, and calm bell counts that exclude pure status FYIs. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **About & Selective Maintenance Reset** — Clear only what you choose (tasks, direct messages, agents, rules, or settings) from the `⚙` maintenance modal, with smart warnings when tasks are unfinished or milestone docs haven't been synced yet. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **Duration Badges & Flow Diagrams** — View active/total durations on every task and open an interactive sequence diagram (with PlantUML export) to inspect turn timing and bottlenecks. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **Managed Crew Launcher (`Start Crew`)** — Save each agent's runner command once inside the UI (or API), then start/stop your entire crew (including rotating supervisors) with one click or auto-start on boot, watching everything in the browser's `>_` live console. → [AGENTS.md §15](AGENTS.md#15-managed-crew-launcher-runner_configs)
@@ -142,6 +142,7 @@ Optional flags:
 - `--model`, `--tier` (`fast|balanced|high`), `--capabilities "a,b"`, `--notes "..."` — optional profile defaults sent on handshake (`--model` is auto-detected from `--cmd` if present; operator UI overrides win).
 - `--no-worktrees` — disable auto-enabling `per_task` isolated sibling git worktrees for `--milestone`.
 - `--copy-files ".env,local.properties"` — comma-separated gitignored relative files to copy when auto-enabling worktrees.
+- `--cmd-timeout <sec>` — terminate hung child CLI process trees cleanly (`rc=124`, task saved `on_hold`, stdout drained safely via background reader so detached child processes cannot hang the runner).
 - `--dry-run` — preview the exact command and prompt without executing `--cmd`.
 - `--milestone <n>` — only process tasks in milestone `n` (omit or `0` to accept all milestones).
 - `--max-runs-per-task 8` — safety cap on CLI invocations per task per session (`0` = unlimited).
@@ -207,6 +208,8 @@ copilot mcp add ai-crew-deck `
 | `GET` | `/api/events` | SSE real-time stream for the UI |
 | `POST` | `/api/agents/register` | Handshake: register agent + optional profile defaults + return live rules |
 | `PUT` | `/api/agents/{name}/profile` | Override agent `model`, `tier`, `capabilities`, `notes` from UI |
+| `GET` | `/api/agents/{name}/presence` | Lightweight refcounted SSE presence stream (~3s offline detection, releases crashed agent leases) |
+| `DELETE` | `/api/agents/{name}` | Remove a stale registered agent |
 | `POST` | `/api/agents/{name}/quota` | Report/update agent `quota_status` (`ok\|low\|exhausted`), `quota_pct`, `unavailable_until`, `quota_note` |
 | `POST` | `/api/agents/{name}/pause` | Gracefully pause or resume one agent (`{"paused": true\|false, "note": "..."}`) |
 | `POST` | `/api/agents/{name}/resume` | Clear exhausted quota/cooldown and wake waiting runners |
@@ -241,8 +244,10 @@ copilot mcp add ai-crew-deck `
 | `POST` | `/api/tasks/{id}/messages` | Post message (`delegate`, `status`, `question`, `answer`, `review_request`, `review_feedback`, `result`, `error`) |
 | `GET` | `/api/tasks/{id}/messages` | Read/long-poll task messages (`?since_id=0&wait=30&agent=`) |
 | `GET` | `/api/inbox` | Read/long-poll agent inbox (`?agent=supervisor&since_id=0&wait=60`, includes unread `direct_messages`) |
-| `GET` / `POST` | `/api/messages/direct` | List or send out-of-band `human ↔ agent` direct messages |
+| `GET` / `POST` | `/api/messages/direct` | List or send out-of-band `human ↔ agent` direct messages (supports `reply_to_id`) |
 | `POST` | `/api/messages/direct/read` | Mark direct messages as read (`ids` or `to_agent`) |
+| `DELETE` | `/api/messages/direct/{id}` | Delete a queued (unread) direct message |
+| `POST` | `/api/threads/close` · `/api/threads/reopen` | Close or reopen a unified task or direct-message thread (`thread_key`) |
 | `GET` | `/api/runners` | List saved runner launch configs and live managed PIDs |
 | `PUT` / `DELETE` | `/api/agents/{name}/runner` | Save or delete a managed runner launch config |
 | `POST` | `/api/agents/{name}/runner/start` · `/stop` | Start or stop one managed runner |
@@ -256,7 +261,7 @@ Posting `kind: "question"` auto-sets `needs_info`; `answer` returns to `in_progr
 
 ## MCP Tools
 
-`register_agent`, `list_agents`, `get_metrics`, `report_quota`, `resume_task`, `get_rules`, `propose_rule_update`, `get_board`, `create_task`, `update_task`, `activate_task`, `list_tasks`, `get_task`, `claim_task`, `save_checkpoint`, `post_message`, `ask_question`, `answer_question`, `submit_for_review`, `request_changes`, `approve_task`, `complete_task`, `fail_task`, `worktree_create`, `worktree_list`, `worktree_sync`, `worktree_merge`, `worktree_remove`, `wait_for_updates`.
+35 tools: `register_agent`, `list_agents`, `get_metrics`, `report_quota`, `resume_task`, `get_rules`, `propose_rule_update`, `get_board`, `create_task`, `update_task`, `activate_task`, `list_tasks`, `get_task`, `claim_task`, `save_checkpoint`, `post_message`, `ask_question`, `answer_question`, `submit_for_review`, `request_changes`, `approve_task`, `complete_task`, `fail_task`, `worktree_create`, `worktree_list`, `worktree_sync`, `worktree_merge`, `worktree_remove`, `list_resources`, `define_resource`, `acquire_resource`, `release_resource`, `send_direct_message`, `close_thread`, `wait_for_updates`.
 
 ## Token & Quota Tips
 

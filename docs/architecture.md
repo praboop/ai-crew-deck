@@ -12,7 +12,7 @@ flowchart LR
     Hub["EventHub (events.py: SSE + asyncio.Event)"]
     DB[("SQLite WAL (aicrewdeck.db)")]
     WT["Worktree Harness (backend/worktrees.py)"]
-    MCP["MCP Server (mcp_server.py, 29 tools)"]
+    MCP["MCP Server (mcp_server.py, 35 tools)"]
     Sup["Supervisor Agent (MCP Client)"]
     WChat["Conversational Worker (MCP Client)"]
     Runner["Persistent CLI Runner (agent_runner.py)"]
@@ -140,13 +140,13 @@ stateDiagram-v2
 | File | Responsibility |
 | --- | --- |
 | `backend/default_rules/*.md` | Seed/default protocol rules (`shared.md`, `supervisor.md`, `worker.md`) loaded into SQLite |
-| `backend/db.py` | SQLite WAL schema, auto-migrations, task/review/pause/quota/metrics/rules/proposal/`direct_messages` CRUD, selective reset |
-| `backend/events.py` | In-memory `EventHub`: SSE broadcast queues, `asyncio.Event` long-poll waiters, 200-line activity ring buffer |
+| `backend/db.py` | SQLite WAL schema, auto-migrations, task/DAG (`task_dependencies`)/resource lease (`resources`, `resource_leases`)/review/pause/quota/metrics/rules/proposal/`direct_messages`/`message_threads`/`runner_configs` CRUD, selective reset |
+| `backend/events.py` | In-memory `EventHub`: SSE broadcast queues, refcounted live SSE presence (`3s` grace), `asyncio.Event` long-poll waiters, 200-line task activity ring buffer, 400-line per-agent console ring buffer (ANSI/`\r` cleanup, `2,000`-char line cap) |
 | `backend/worktrees.py` | Safe sibling git worktree harness (`create`, `list`, `sync`, `merge --ff-only`, `remove`) |
-| `backend/main.py` | FastAPI REST API, SSE stream, SPA serving (`frontend/dist`), automatic claim/approve worktree orchestration |
+| `backend/main.py` | FastAPI REST API, SSE stream, SPA serving (`frontend/dist`), `_ManagedRunnerManager`, live presence & console endpoints, resource leases, thread close/reopen, automatic claim/approve worktree orchestration |
 | `backend/mcp_server.py` | Stdio MCP wrapper (35 tools, `MCPServer` / `FastMCP` compatible) with handshake `instructions` and live SSE presence |
-| `backend/agent_runner.py` | Zero-idle long-poll CLI runner: live output streaming, SHA-256 checkpoints, pause/resume resync, quota probe, worktree `cwd` |
+| `backend/agent_runner.py` | Zero-idle long-poll CLI runner (`worker` and rotating `--role supervisor`), `--cmd-timeout` with `queue.Queue` stdout reader, live SSE presence, console streamer, resource pre-flight + port env injection, SHA-256 checkpoints, pause/resume resync, human message wakeup, quota probe, worktree `cwd` |
 | `backend/demo_agents.py` | End-to-end sample workflow script (`supervisor` + `worker-1/2/3`) |
 | `frontend/src/api.js` | Fetch wrappers + SSE subscription helper |
-| `frontend/src/App.jsx` | Option A master–detail cockpit, responsive Grid view, crisp Agent Strip + overflow popover, `🔔` Attention & Direct Messages drawer, `⚙` About & Selective Reset modal, Rules/Proposals/Metrics/Worktrees modals, SVG `Flow` diagram |
+| `frontend/src/App.jsx` | Option A master–detail cockpit, responsive Grid view, sticky Agent Strip + overflow popover + `Start/Stop Crew`, `>_` `ConsoleDrawer` (`Structured \| Raw`), `🔔` unified threaded Messages drawer (`#id`/`DM #id`, Close/Reopen, `Clear resolved`), `🔒 Resources`, `🕸 Graph` (`DagModal`), `⚙` About & Selective Reset modal, Rules/Proposals/Metrics/Worktrees modals, SVG `Flow` diagram |
 | `frontend/src/index.css` | Dark theme cockpit layout, responsive grid, drawer/toast/popover styles, status/quota/worktree badges, modal/scroll styles |
