@@ -4135,59 +4135,246 @@ function DagModal({ milestone, tasks, onClose, onSelectTask }) {
   );
 }
 
+function parseConsoleBlocks(lines) {
+  const blocks = [];
+  let i = 0;
+  let lastThought = "";
+  let lastTokens = "";
+
+  const pushRaw = (text) => {
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.type === "raw") {
+      prev.lines.push(text);
+    } else {
+      blocks.push({ type: "raw", id: `b-${blocks.length}`, lines: [text] });
+    }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[(INFO|WARN|ERROR)\]/.test(line) || line.startsWith("[board] ")) {
+      blocks.push({ type: "runner", id: `b-${blocks.length}`, text: line });
+      i += 1;
+      continue;
+    }
+
+    if (trimmed === "tokens used" && i + 1 < lines.length && /^[\d,]+$/.test(lines[i + 1].trim())) {
+      lastTokens = lines[i + 1].trim();
+      blocks.push({ type: "tokens", id: `b-${blocks.length}`, value: lastTokens });
+      i += 2;
+      continue;
+    }
+
+    if (trimmed.startsWith("mcp: ")) {
+      const rest = trimmed.slice(5);
+      const isStart = rest.endsWith(" started");
+      const isDone = rest.endsWith(" (completed)") || rest.endsWith(" completed");
+      const isFail = rest.toLowerCase().includes("failed") || rest.toLowerCase().includes("error");
+      const name = rest.replace(/ (started|\(completed\)|completed)$/, "");
+      const prev = blocks[blocks.length - 1];
+      if (isDone && prev && prev.type === "mcp" && prev.name === name && prev.status === "running") {
+        prev.status = "done";
+      } else {
+        blocks.push({
+          type: "mcp",
+          id: `b-${blocks.length}`,
+          name,
+          status: isFail ? "error" : isDone ? "done" : isStart ? "running" : "info",
+        });
+      }
+      i += 1;
+      continue;
+    }
+
+    if (trimmed === "exec") {
+      const cmdLines = [];
+      i += 1;
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "codex" &&
+        !lines[i].trim().startsWith("mcp: ") &&
+        lines[i].trim() !== "exec" &&
+        lines[i].trim() !== "tokens used" &&
+        !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[/.test(lines[i])
+      ) {
+        cmdLines.push(lines[i]);
+        i += 1;
+      }
+      const statusIdx = cmdLines.findIndex((l) => /^\s*(succeeded|failed|exited)\b/i.test(l));
+      const cmdHeader = cmdLines[0] ? cmdLines[0].slice(0, 96) : "command";
+      const resultLine = statusIdx >= 0 ? cmdLines[statusIdx].trim() : "";
+      blocks.push({
+        type: "exec",
+        id: `b-${blocks.length}`,
+        header: cmdHeader,
+        result: resultLine,
+        failed: /failed|error|code [1-9]/i.test(resultLine),
+        body: cmdLines.join("\n"),
+      });
+      continue;
+    }
+
+    if (trimmed === "codex") {
+      const msgLines = [];
+      i += 1;
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "codex" &&
+        !lines[i].trim().startsWith("mcp: ") &&
+        lines[i].trim() !== "exec" &&
+        lines[i].trim() !== "tokens used" &&
+        !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[/.test(lines[i])
+      ) {
+        msgLines.push(lines[i]);
+        i += 1;
+      }
+      const text = msgLines.join("\n").trim();
+      if (text) {
+        lastThought = text;
+        blocks.push({ type: "thought", id: `b-${blocks.length}`, text });
+      }
+      continue;
+    }
+
+    if (trimmed === "") {
+      i += 1;
+      continue;
+    }
+    pushRaw(line);
+    i += 1;
+  }
+
+  const hasStructured = blocks.some((b) => b.type === "thought" || b.type === "mcp" || b.type === "exec");
+  return { blocks, lastThought, lastTokens, hasStructured };
+}
+
+function ConsoleBlockItem({ block }) {
+  const [open, setOpen] = useState(false);
+
+  if (block.type === "thought") {
+    return (
+      <div className="console-thought-card">
+        <div className="console-thought-head">💭 Agent message</div>
+        <div className="console-thought-body">{block.text}</div>
+      </div>
+    );
+  }
+  if (block.type === "mcp") {
+    return (
+      <div className={`console-mcp-pill ${block.status}`}>
+        <span>{block.status === "done" ? "✓" : block.status === "error" ? "✗" : "⋯"}</span>
+        <span>{block.name}</span>
+      </div>
+    );
+  }
+  if (block.type === "exec") {
+    return (
+      <div className="console-exec-card">
+        <button type="button" className="console-exec-head" onClick={() => setOpen((v) => !v)}>
+          <span>{open ? "▾" : "▸"} exec · {block.header}</span>
+          {block.result && (
+            <span className={block.failed ? "console-exec-fail" : "console-exec-ok"}>{block.result}</span>
+          )}
+        </button>
+        {open && <pre className="console-exec-body">{block.body}</pre>}
+      </div>
+    );
+  }
+  if (block.type === "tokens") {
+    return <div className="console-tokens-pill">Tokens used: <strong>{block.value}</strong></div>;
+  }
+  if (block.type === "runner") {
+    return <div className="console-runner-line">{block.text}</div>;
+  }
+  return <pre className="console-raw-chunk">{block.lines.join("\n")}</pre>;
+}
+
 function ConsoleDrawer({ agentName, agent, lines, nowMs, onClose, onClearLocal }) {
   const [followTail, setFollowTail] = useState(true);
-  const preRef = useRef(null);
+  const [viewMode, setViewMode] = useState("structured");
+  const scrollRef = useRef(null);
   const presence = agent ? getAgentPresence(agent, nowMs) : { status: "offline", label: "Offline" };
 
+  const parsed = useMemo(() => parseConsoleBlocks(lines), [lines]);
+  const showStructured = viewMode === "structured" && parsed.hasStructured;
+
   useEffect(() => {
-    if (followTail && preRef.current) {
-      preRef.current.scrollTop = preRef.current.scrollHeight;
+    if (followTail && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [followTail, lines.length]);
+  }, [followTail, lines.length, showStructured]);
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
-      <div className="drawer-panel" style={{ width: "min(760px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
+      <div className="drawer-panel" style={{ width: "min(780px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
         <div className="drawer-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span className={`agent-presence-dot ${presence.status}`} title={presence.label} />
             <h2 style={{ fontFamily: "var(--mono)", fontSize: 14 }}>&gt;_ {agentName}</h2>
-            <span className="msg-time">{lines.length} line{lines.length === 1 ? "" : "s"}</span>
+            <span className="msg-time">
+              {lines.length} line{lines.length === 1 ? "" : "s"}
+              {parsed.lastTokens ? ` · ${parsed.lastTokens} tok` : ""}
+            </span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="seg-toggle" role="tablist" aria-label="Console view mode">
+              <button type="button" className={viewMode === "structured" ? "active" : ""} onClick={() => setViewMode("structured")}>
+                Structured
+              </button>
+              <button type="button" className={viewMode === "raw" ? "active" : ""} onClick={() => setViewMode("raw")}>
+                Raw
+              </button>
+            </div>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "var(--text-muted)", cursor: "pointer" }}>
               <input type="checkbox" checked={followTail} onChange={(e) => setFollowTail(e.target.checked)} />
               <span>Follow tail</span>
             </label>
             <button type="button" className="btn" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={onClearLocal}>
-              Clear view
+              Clear
             </button>
             <button type="button" className="btn" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={onClose}>
               Close
             </button>
           </div>
         </div>
-        <pre
-          ref={preRef}
-          className="live-output-pre"
-          style={{
-            flex: 1,
-            margin: 0,
-            maxHeight: "none",
-            borderRadius: 0,
-            border: "none",
-            padding: "12px 14px",
-            fontSize: 11.5,
-            lineHeight: 1.45,
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {lines.length
-            ? lines.join("\n")
-            : `No console output captured for '${agentName}' yet.\nOutput streams automatically when launched via agent_runner.py (ANSI cleaned, lines capped at 2,000 chars, latest 400 lines kept in memory).`}
-        </pre>
+
+        {showStructured && parsed.lastThought && (
+          <div className="console-latest-banner">
+            <span className="console-latest-label">Latest</span>
+            <span className="console-latest-text">{parsed.lastThought}</span>
+          </div>
+        )}
+
+        {showStructured ? (
+          <div ref={scrollRef} className="drawer-body" style={{ gap: 8 }}>
+            {parsed.blocks.map((b) => (
+              <ConsoleBlockItem key={b.id} block={b} />
+            ))}
+          </div>
+        ) : (
+          <pre
+            ref={scrollRef}
+            className="live-output-pre"
+            style={{
+              flex: 1,
+              margin: 0,
+              maxHeight: "none",
+              borderRadius: 0,
+              border: "none",
+              padding: "12px 14px",
+              fontSize: 11.5,
+              lineHeight: 1.45,
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {lines.length
+              ? lines.join("\n")
+              : `No console output captured for '${agentName}' yet.\nOutput streams automatically when launched via agent_runner.py (ANSI cleaned, lines capped at 2,000 chars, latest 400 lines kept in memory).`}
+          </pre>
+        )}
       </div>
     </div>
   );
