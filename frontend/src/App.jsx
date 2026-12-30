@@ -4,6 +4,7 @@ import {
   approveRuleProposal,
   createTask,
   deleteAgent,
+  deleteDirectMessage,
   deleteResource,
   fetchActivity,
   fetchBoard,
@@ -2752,6 +2753,7 @@ function InboxDrawer({
   onJumpTask,
   onOpenProposals,
   onSendDirect,
+  onDeleteDirect,
   onReplyTask,
   onMarkDirectRead,
 }) {
@@ -2971,6 +2973,19 @@ function InboxDrawer({
                       <button type="button" className="tiny-link-btn" onClick={() => startReplyDm(m)}>
                         ↩ Reply
                       </button>
+                      {isOutgoing && isUnread && onDeleteDirect && (
+                        <button
+                          type="button"
+                          className="tiny-link-btn tiny-danger-btn"
+                          onClick={async () => {
+                            await onDeleteDirect(m.id);
+                            if (replyTo?.id === m.id) setReplyTo(null);
+                          }}
+                          title="Cancel and delete this queued message before the agent reads it"
+                        >
+                          Delete
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -3610,6 +3625,10 @@ export default function App() {
             })
           );
         },
+        direct_message_deleted: ({ id }) => {
+          if (id === undefined || id === null) return;
+          setDirectMessages((prev) => prev.filter((m) => m.id !== id));
+        },
         rules_updated: ({ rules: nextRules, agents: nextAgents }) => {
           if (nextRules) setRules(nextRules);
           if (nextAgents) setAgents(nextAgents);
@@ -3845,6 +3864,16 @@ export default function App() {
       await markDirectMessagesRead({ ids });
     } catch {
       // Ignore read-receipt failures.
+    }
+  }, []);
+
+  const handleDeleteDirect = useCallback(async (id) => {
+    try {
+      await deleteDirectMessage(id);
+      setDirectMessages((prev) => prev.filter((m) => m.id !== id));
+      setError("");
+    } catch (err) {
+      setError(err.message);
     }
   }, []);
 
@@ -4333,6 +4362,7 @@ export default function App() {
           onJumpTask={handleJumpTask}
           onOpenProposals={() => setShowRulesModal(true)}
           onSendDirect={handleSendDirect}
+          onDeleteDirect={handleDeleteDirect}
           onReplyTask={handleSendMessage}
           onMarkDirectRead={handleMarkDirectRead}
         />

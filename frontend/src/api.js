@@ -182,6 +182,17 @@ export async function markDirectMessagesRead(payload) {
   return res.json();
 }
 
+export async function deleteDirectMessage(messageId) {
+  const res = await fetch(`/api/messages/direct/${messageId}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to delete message (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function saveRule(scope, content) {
   const res = await fetch(`/api/rules/${scope}`, {
     method: "PUT",
@@ -298,6 +309,7 @@ export function subscribeEvents(handlers, onStatusChange) {
     "message_created",
     "direct_message_created",
     "direct_messages_read",
+    "direct_message_deleted",
     "board_reset",
     "rules_updated",
     "proposal_created",

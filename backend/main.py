@@ -424,6 +424,18 @@ def mark_direct_messages_read(payload: DirectMessageReadRequest):
     return {"ok": True, "updated": count}
 
 
+@app.delete("/api/messages/direct/{message_id}")
+def delete_direct_message(message_id: int):
+    try:
+        db.delete_direct_message(message_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    hub.broadcast("direct_message_deleted", {"id": message_id})
+    return {"ok": True, "id": message_id}
+
+
 # ---------- Handshake Rules & Agents ----------
 
 

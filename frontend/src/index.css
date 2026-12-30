@@ -1421,6 +1421,14 @@ body {
   text-decoration: underline;
 }
 
+.tiny-danger-btn {
+  color: #f87171;
+}
+
+.tiny-danger-btn:hover {
+  color: #fca5a5;
+}
+
 .inline-task-reply {
   display: flex;
   gap: 6px;

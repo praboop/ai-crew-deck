@@ -2888,6 +2888,20 @@ def mark_direct_messages_read(ids: list[int] | None = None, to_agent: str | None
         return 0
 
 
+def delete_direct_message(message_id: int) -> bool:
+    """Delete an unread (queued) direct message. Fails if already delivered/read."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, read_at FROM direct_messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        if not row:
+            raise LookupError(f"Direct message {message_id} not found.")
+        if row["read_at"] is not None:
+            raise ValueError("Cannot delete a direct message that has already been read by the agent.")
+        cur = conn.execute("DELETE FROM direct_messages WHERE id = ? AND read_at IS NULL", (message_id,))
+        return cur.rowcount > 0
+
+
 def reset_board(
     *,
     tasks: bool = True,
