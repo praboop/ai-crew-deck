@@ -54,6 +54,88 @@ def _configure_stdio_utf8() -> None:
 
 _configure_stdio_utf8()
 
+
+class _SingleInstanceLock:
+    """OS-level non-blocking per-(api, agent) lock preventing duplicate runners.
+
+    Automatically released by the OS on process exit or crash (no stale lock issues).
+    """
+
+    def __init__(self, api_base: str, agent_name: str) -> None:
+        safe_agent = re.sub(r"[^A-Za-z0-9._-]+", "-", agent_name.strip()) or "worker"
+        api_hash = hashlib.sha256(api_base.rstrip("/").lower().encode("utf-8")).hexdigest()[:8]
+        self.path = Path(tempfile.gettempdir()) / f"aicrewdeck-runner-{safe_agent}-{api_hash}.lock"
+        self._fd: int | None = None
+
+    def acquire(self) -> tuple[bool, str]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                # Ensure at least 1 byte exists at offset 0 for byte-range locking (PID lives at offset 1+).
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"L")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            existing_pid = ""
+            try:
+                os.lseek(fd, 1 if os.name == "nt" else 0, os.SEEK_SET)
+                existing_pid = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
+            except OSError:
+                pass
+            os.close(fd)
+            return False, existing_pid
+
+        try:
+            if os.name == "nt":
+                os.ftruncate(fd, 1)
+                os.lseek(fd, 1, os.SEEK_SET)
+            else:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+        except OSError:
+            pass
+        self._fd = fd
+        return True, str(os.getpid())
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def __enter__(self) -> "_SingleInstanceLock":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
 DEFAULT_API_URL = (os.getenv("AICREWDECK_API_URL") or os.getenv("TASKBOARD_API_URL") or "http://127.0.0.1:8000").rstrip("/")
 DEFAULT_CMD = (os.getenv("AICREWDECK_AGENT_CMD") or os.getenv("TASKBOARD_AGENT_CMD") or "").strip()
 ACTIONABLE_KINDS = {"delegate", "answer", "review_feedback"}
@@ -1255,6 +1337,32 @@ def main() -> int:
     wait_sec = max(1, min(args.wait, 120))
     model_default = args.model.strip() or _extract_model_from_cmd(args.cmd)
 
+    lock: _SingleInstanceLock | None = None
+    if not args.dry_run:
+        lock = _SingleInstanceLock(api_base, args.agent)
+        ok, holder_pid = lock.acquire()
+        if not ok:
+            pid_info = f" (pid={holder_pid})" if holder_pid else ""
+            log(
+                "ERROR",
+                f"Another runner for agent '{args.agent}' against {api_base} is already running{pid_info}. Exiting.",
+            )
+            return 1
+
+    try:
+        return _run_main_loop(args, api_base, workspace, wait_sec, model_default)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _run_main_loop(
+    args: argparse.Namespace,
+    api_base: str,
+    workspace: Path,
+    wait_sec: int,
+    model_default: str,
+) -> int:
     with httpx.Client(base_url=api_base, timeout=wait_sec + 15.0, trust_env=False) as client:
         # 1. Handshake registration -> pull live worker rules & prepopulate profile defaults
         while True:
