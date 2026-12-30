@@ -98,6 +98,7 @@ class TaskCreate(BaseModel):
     initial_status: Literal["backlog", "todo"] = "todo"
     capability_tags: str | list[str] | None = None
     required_resources: str | list[str] | None = None
+    blocked_by: str | list[int] | None = None
 
 
 class ActivityPostRequest(BaseModel):
@@ -120,6 +121,7 @@ class TaskUpdateRequest(BaseModel):
     capability_tags: str | list[str] | None = None
     assigned_agent: str | None = None
     required_resources: str | list[str] | None = None
+    blocked_by: str | list[int] | None = None
 
 
 class ResourceUpsertRequest(BaseModel):
@@ -284,6 +286,7 @@ class RuleProposalRejectRequest(BaseModel):
 class SettingsUpdateRequest(BaseModel):
     max_review_rounds: int | None = Field(None, ge=1, le=50)
     board_paused: bool | None = None
+    auto_activate_unblocked: bool | None = None
 
 
 class BoardResetRequest(BaseModel):
@@ -563,6 +566,7 @@ def update_settings(payload: SettingsUpdateRequest):
         settings = db.update_settings(
             max_review_rounds=payload.max_review_rounds,
             board_paused=payload.board_paused,
+            auto_activate_unblocked=payload.auto_activate_unblocked,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1206,7 +1210,10 @@ def create_task(payload: TaskCreate):
             initial_status=payload.initial_status,
             capability_tags=payload.capability_tags,
             required_resources=payload.required_resources,
+            blocked_by=payload.blocked_by,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         if "UNIQUE constraint failed" in str(exc):
             raise HTTPException(
@@ -1237,6 +1244,7 @@ def update_task(task_id: int, payload: TaskUpdateRequest):
             capability_tags=payload.capability_tags,
             assigned_agent=payload.assigned_agent,
             required_resources=payload.required_resources,
+            blocked_by=payload.blocked_by,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1522,9 +1530,17 @@ def approve_task(task_id: int, payload: ApproveRequest):
 
     _broadcast_resources_updated(wake_waiters=True)
     _auto_close_task_threads(task_id)
+    newly_unblocked, auto_activated = db.handle_task_unblocked(task_id, payload.agent)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
+    for act_task, act_msg in auto_activated:
+        hub.broadcast("task_updated", {"task": act_task, "message": act_msg})
+        hub.notify_message(act_msg["to_agent"], act_task["id"])
     out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)
+    if newly_unblocked:
+        out["newly_unblocked_tasks"] = newly_unblocked
+    if auto_activated:
+        out["auto_activated_tasks"] = [t["id"] for t, _ in auto_activated]
     if wt_merge is not None:
         out["worktree_merge"] = wt_merge
     return out
@@ -1572,9 +1588,17 @@ def complete_task(task_id: int, payload: CompleteRequest):
 
     _broadcast_resources_updated(wake_waiters=True)
     _auto_close_task_threads(task_id)
+    newly_unblocked, auto_activated = db.handle_task_unblocked(task_id, payload.agent)
     hub.broadcast("task_updated", {"task": task, "message": msg})
     hub.notify_message(msg["to_agent"], task["id"])
+    for act_task, act_msg in auto_activated:
+        hub.broadcast("task_updated", {"task": act_task, "message": act_msg})
+        hub.notify_message(act_msg["to_agent"], act_task["id"])
     out = _build_approval_response(task, msg, next_backlog, board_paused, payload.agent)
+    if newly_unblocked:
+        out["newly_unblocked_tasks"] = newly_unblocked
+    if auto_activated:
+        out["auto_activated_tasks"] = [t["id"] for t, _ in auto_activated]
     if wt_merge is not None:
         out["worktree_merge"] = wt_merge
     return out

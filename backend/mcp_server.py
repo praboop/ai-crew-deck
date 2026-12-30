@@ -47,6 +47,7 @@ AICrewDeck Handshake Protocol:
    `activate_task(task_id=next_backlog_task.id, agent="supervisor")` and resume `wait_for_updates` instead of stopping. Use `initial_status="backlog"` when queuing future milestone tasks upfront.
    Use `list_agents()` and `get_metrics()` to match tasks by worker tier/capabilities/track record, and set `capability_tags` on `create_task`.
    Use board-managed resources (`list_resources`, `define_resource`, `acquire_resource`, `release_resource`) and `required_resources` on tasks instead of ad-hoc repo lock files; use allocated port env vars and never force-release another agent's live lease.
+   Declare explicit DAG dependencies with `blocked_by` on `create_task`/`update_task` (leave independent tasks unblocked for parallel execution). On `approve_task`, check `newly_unblocked_tasks` first before falling back to `next_backlog_task`.
    If partial work must pause, call `save_checkpoint` so resuming agents know what was done and which files changed.
    Respect `board_paused: true` (do not activate or claim new tasks while paused).
    Check `quota_status` / `quota_pct` on `list_agents()` (and use `report_quota` if known). On a `board` `quota_exhausted` alert:
@@ -304,6 +305,7 @@ async def create_task(
     initial_status: str = "todo",
     capability_tags: str = "",
     required_resources: str = "",
+    blocked_by: str = "",
 ) -> dict[str, Any]:
     """Create a task under a milestone (auto-creates the milestone if missing).
 
@@ -331,6 +333,7 @@ async def create_task(
             "initial_status": initial_status,
             "capability_tags": capability_tags or None,
             "required_resources": required_resources or None,
+            "blocked_by": blocked_by or None,
         },
     )
 
@@ -367,6 +370,7 @@ async def update_task(
     capability_tags: str = "",
     assigned_agent: str = "",
     required_resources: str = "",
+    blocked_by: str = "",
 ) -> dict[str, Any]:
     """Update a `backlog` or `todo` task's details just-in-time before activating it.
 
@@ -383,6 +387,8 @@ async def update_task(
         body["assigned_agent"] = assigned_agent
     if required_resources:
         body["required_resources"] = required_resources
+    if blocked_by:
+        body["blocked_by"] = blocked_by
     return await _request("PATCH", f"/api/tasks/{task_id}", json_body=body)
 
 

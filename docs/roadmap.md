@@ -18,8 +18,8 @@ Tracked enhancements for future releases. Completed features are documented in [
   - Optional per-command timeout in `agent_runner.py` / resource settings to stop hung child commands deterministically.
   - UI pill showing active holders + 1-click **Force Release** for the human operator.
 
-### 2. DAG Task Dependencies (`blocked_by`) (`v0.5.x` — Medium Priority)
-- **Status:** Planned
+### 2. DAG Task Dependencies (`blocked_by`) (`v0.5.x` — Shipped)
+- **Status:** Completed — see [AGENTS.md §14](../AGENTS.md#14-dag-task-dependencies-blocked_by).
 - **Problem:** Sequential `backlog` activation forces the supervisor to manually track which tasks depend on which and prevents parallel workers from automatically picking up independent unblocked tasks.
 - **Proposed Design:**
   - `task_dependencies(task_id, blocked_by_task_id)` table with cycle detection on `create_task` / `update_task`.

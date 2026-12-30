@@ -1915,6 +1915,31 @@ function RulesModal({
           </div>
         </div>
 
+        <div className="settings-bar" style={{ marginTop: -4 }}>
+          <div className="settings-label">
+            <span>Auto-activate unblocked DAG tasks</span>
+            <span className="settings-hint">
+              Off by default so the supervisor checks relevance first; when on, downstream tasks jump to <code>todo</code> as soon as all <code>blocked_by</code> tasks finish.
+            </span>
+          </div>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={!!settings?.auto_activate_unblocked}
+              onChange={async (e) => {
+                try {
+                  const updated = await saveSettings({ auto_activate_unblocked: e.target.checked });
+                  onSettingsSaved(updated);
+                  setNotice(`Auto-activate unblocked DAG tasks ${updated.auto_activate_unblocked ? "enabled" : "disabled"}.`);
+                } catch (err) {
+                  setError(err.message);
+                }
+              }}
+            />
+            <span>{settings?.auto_activate_unblocked ? "Enabled" : "Manual"}</span>
+          </label>
+        </div>
+
         {agents.length > 0 && (
           <div className="rules-agents-row">
             {agents.map((a) => (
@@ -2147,6 +2172,7 @@ function NewTaskModal({ onClose, onCreated }) {
     initial_status: "todo",
     capability_tags: "",
     required_resources: "",
+    blocked_by: "",
   });
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -2162,6 +2188,7 @@ function NewTaskModal({ onClose, onCreated }) {
         assigned_agent: form.assigned_agent.trim() || null,
         capability_tags: form.capability_tags.trim() || null,
         required_resources: form.required_resources.trim() || null,
+        blocked_by: form.blocked_by.trim() || null,
       });
       onCreated();
       onClose();
@@ -2252,6 +2279,16 @@ function NewTaskModal({ onClose, onCreated }) {
                 placeholder="sdk-lock, dev-ports"
               />
             </div>
+          </div>
+
+          <div className="form-field">
+            <label>Blocked By (optional task IDs, comma-separated)</label>
+            <input
+              type="text"
+              value={form.blocked_by}
+              onChange={(e) => setForm({ ...form, blocked_by: e.target.value })}
+              placeholder="e.g. 12, 14"
+            />
           </div>
 
           <div className="form-field">
@@ -2604,11 +2641,28 @@ function TaskDetailPane({
       </div>
 
       <div className="detail-scroll" ref={scrollRef}>
-        {(tags.length > 0 || (task.required_resources || []).length > 0 || (task.leases || []).length > 0) && (
+        {(tags.length > 0 || (task.required_resources || []).length > 0 || (task.leases || []).length > 0 || (task.blocked_by_numbers || []).length > 0) && (
           <div className="cap-chips" style={{ marginBottom: 0 }}>
             {tags.map((tag) => (
               <span key={tag} className="cap-chip">{tag}</span>
             ))}
+            {(task.blocked_by_numbers || []).map((bNum, idx) => {
+              const bid = (task.blocked_by || [])[idx];
+              const isUnmet = (task.unmet_blockers || []).some((u) => u.id === bid);
+              return (
+                <span
+                  key={`dep-${bid || bNum}`}
+                  className="cap-chip"
+                  style={{
+                    borderColor: isUnmet ? "rgba(248, 113, 113, 0.5)" : "rgba(52, 211, 153, 0.45)",
+                    color: isUnmet ? "#f87171" : "var(--done)",
+                  }}
+                  title={isUnmet ? `Waiting on ${bNum} to finish done` : `Dependency ${bNum} complete`}
+                >
+                  {isUnmet ? `⛔ ${bNum}` : `✓ ${bNum}`}
+                </span>
+              );
+            })}
             {(task.required_resources || []).map((rn) => (
               <span key={`req-${rn}`} className="cap-chip" style={{ borderColor: "rgba(251, 191, 36, 0.45)", color: "var(--waiting)" }} title={`Requires resource '${rn}'`}>
                 🔒 {rn}
@@ -4232,9 +4286,27 @@ export default function App() {
             {t.task_number}
           </span>
           <span className="rail-card-title" title={t.title}>{t.title}</span>
-          <span className={`status-pill ${t.status}`} style={{ fontSize: 10, padding: "1px 6px" }}>
-            {STATUS_LABEL[t.status] || t.status}
-          </span>
+          {t.is_blocked ? (
+            <span
+              className="status-pill"
+              style={{ fontSize: 9.5, padding: "1px 5px", color: "#f87171", borderColor: "rgba(248,113,113,0.45)" }}
+              title={`Blocked by: ${(t.unmet_blockers || []).map((u) => u.task_number).join(", ")}`}
+            >
+              ⛔ {(t.unmet_blockers || [])[0]?.task_number || "blocked"}
+            </span>
+          ) : t.status === "backlog" && (t.blocked_by || []).length > 0 ? (
+            <span
+              className="status-pill done"
+              style={{ fontSize: 9.5, padding: "1px 5px" }}
+              title="All dependencies completed — ready to activate"
+            >
+              Ready
+            </span>
+          ) : (
+            <span className={`status-pill ${t.status}`} style={{ fontSize: 10, padding: "1px 6px" }}>
+              {STATUS_LABEL[t.status] || t.status}
+            </span>
+          )}
         </button>
       );
     }

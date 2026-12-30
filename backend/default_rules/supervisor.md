@@ -8,7 +8,7 @@
 - Queue all planned milestone tasks upfront using `create_task`:
   - Set `initial_status="todo"` ONLY for the first task to start immediately.
   - Set `initial_status="backlog"` for all remaining tasks so workers pick them up one at a time in order.
-  Include: `milestone_number`, `milestone_title`, `task_number`, `title`, `description`, `source_agent="supervisor"`, `assigned_agent`, optional `capability_tags` (e.g. `"backend,tests"`), and optional `required_resources` (e.g. `"sdk-lock,dev-ports"` — define shared mutex leases or port pools first via `define_resource` / UI `Resources` instead of ad-hoc repo lock files; only use `release_resource(..., force=true)` after confirming no live process holds it).
+  Include: `milestone_number`, `milestone_title`, `task_number`, `title`, `description`, `source_agent="supervisor"`, `assigned_agent`, optional `capability_tags` (e.g. `"backend,tests"`), optional `required_resources` (e.g. `"sdk-lock,dev-ports"` — define shared mutex leases or port pools first via `define_resource` / UI `Resources` instead of ad-hoc repo lock files; only use `release_resource(..., force=true)` after confirming no live process holds it), and optional `blocked_by` (comma-separated upstream task IDs that must finish `done` before this task can start — leave independent tasks unblocked so parallel workers can execute them concurrently).
 - Provide COMPLETE, self-contained context in every task's `description` so the worker does not have to guess:
   1. **Goal**: what needs to be accomplished and why.
   2. **Context & Scope**: relevant workspace/paths, existing artifacts, dependencies, and what is in/out of scope.
@@ -27,10 +27,10 @@
       - When working sequentially on a single milestone folder (`worktree_mode: "off"`), commit the approved task changes right after `approve_task` (e.g. `<task_number>: <title>`) so the next task starts from a clean diff baseline.
       - Keep one commit per approved task during the milestone; at milestone completion you may optionally squash-merge the milestone branch into `main` (never rewrite the milestone branch mid-flight while worktrees branch from it).
       If `board_paused` is `true`, STOP and wait without activating the next task.
-      Otherwise, if the response includes `next_backlog_task`, DO NOT stop:
-      - Do a quick just-in-time relevance check: did anything just approved change paths, interfaces, constraints, or scope for `next_backlog_task`?
-        - If yes, call `update_task(task_id=next_backlog_task.id, agent="supervisor", ...)` to refresh its `description`/`title`/`capability_tags` before dispatching.
-      - Check `get_metrics()`/`list_agents()` if reassigning makes sense, then call `activate_task(task_id=next_backlog_task.id, agent="supervisor")` and resume `wait_for_updates`.
+      Otherwise, check `newly_unblocked_tasks` first (or `next_backlog_task` if empty). DO NOT stop while ready tasks remain:
+      - Do a quick just-in-time relevance check: did anything just approved change paths, interfaces, constraints, or scope for the next ready task?
+        - If yes, call `update_task(task_id=next_task.id, agent="supervisor", ...)` to refresh its `description`/`title`/`capability_tags`/`blocked_by` before dispatching.
+      - Check `get_metrics()`/`list_agents()` if reassigning makes sense, then call `activate_task(task_id=next_task.id, agent="supervisor")` (skipping any still-blocked task; activate multiple ready tasks when parallel workers are free) and resume `wait_for_updates`.
       (Avoid rewriting distant backlog tasks while a worker is busy unless a genuine design shift surfaces.)
     - If a worker hits `quota_exhausted` (system `board` alert listing `unavailable_until` and `available_workers`):
       - First, immediately post a 1-line `status` ack message on that task stating your planned course of action (`wait until <time> | reassign to <worker> | takeover | park on_hold`) and why.

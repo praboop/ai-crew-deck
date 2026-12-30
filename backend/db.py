@@ -497,7 +497,15 @@ def init_db() -> None:
                 expires_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS task_dependencies (
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                blocked_by_task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                PRIMARY KEY (task_id, blocked_by_task_id),
+                CHECK (task_id != blocked_by_task_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tasks_milestone ON tasks(milestone_id);
+            CREATE INDEX IF NOT EXISTS idx_task_deps_blocker ON task_dependencies(blocked_by_task_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
             CREATE INDEX IF NOT EXISTS idx_messages_to_agent ON messages(to_agent, id);
             CREATE INDEX IF NOT EXISTS idx_proposals_status ON rule_proposals(status, id);
@@ -552,7 +560,13 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "close_thread" not in sup_row["content"] and "required_resources" in sup_row["content"]:
+            if sup_row and "blocked_by" not in sup_row["content"] and "close_thread" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                conn.execute(
+                    "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
+                    (DEFAULT_RULES["supervisor"], next_v, now),
+                )
+            elif sup_row and "close_thread" not in sup_row["content"] and "required_resources" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 for scope_key in ("shared", "supervisor"):
                     conn.execute(
@@ -771,6 +785,100 @@ def _hydrate_agent(d: dict[str, Any], current_version: int) -> dict[str, Any]:
     return d
 
 
+def _parse_task_ids(raw: str | list[int | str] | None) -> list[int]:
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else str(raw).split(",")
+    out: list[int] = []
+    seen: set[int] = set()
+    for x in items:
+        s = str(x).strip()
+        if not s:
+            continue
+        val = int(s)
+        if val <= 0:
+            raise ValueError(f"Invalid task ID in blocked_by: {x}")
+        if val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def _would_create_cycle_conn(conn: sqlite3.Connection, task_id: int, new_blockers: list[int]) -> bool:
+    if task_id in new_blockers:
+        return True
+    stack = list(new_blockers)
+    visited: set[int] = set()
+    while stack:
+        curr = stack.pop()
+        if curr == task_id:
+            return True
+        if curr in visited:
+            continue
+        visited.add(curr)
+        rows = conn.execute(
+            "SELECT blocked_by_task_id FROM task_dependencies WHERE task_id = ?",
+            (curr,),
+        ).fetchall()
+        for r in rows:
+            stack.append(int(r["blocked_by_task_id"]))
+    return False
+
+
+def _set_task_dependencies_conn(conn: sqlite3.Connection, task_id: int, blocker_ids: list[int]) -> None:
+    if blocker_ids:
+        placeholders = ",".join("?" for _ in blocker_ids)
+        found = {
+            int(r["id"])
+            for r in conn.execute(
+                f"SELECT id FROM tasks WHERE id IN ({placeholders})", tuple(blocker_ids)
+            ).fetchall()
+        }
+        missing = [bid for bid in blocker_ids if bid not in found]
+        if missing:
+            raise ValueError(f"blocked_by task ID(s) not found: {missing}")
+        if _would_create_cycle_conn(conn, task_id, blocker_ids):
+            raise ValueError(f"Dependency cycle detected when setting blocked_by={blocker_ids} on task {task_id}.")
+    conn.execute("DELETE FROM task_dependencies WHERE task_id = ?", (task_id,))
+    for bid in blocker_ids:
+        conn.execute(
+            "INSERT INTO task_dependencies (task_id, blocked_by_task_id) VALUES (?, ?)",
+            (task_id, bid),
+        )
+
+
+def _attach_dependencies_conn(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> None:
+    if not tasks:
+        return
+    ids = [int(t["id"]) for t in tasks]
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""
+        SELECT d.task_id, d.blocked_by_task_id, b.task_number, b.status
+        FROM task_dependencies d
+        JOIN tasks b ON b.id = d.blocked_by_task_id
+        WHERE d.task_id IN ({placeholders})
+        ORDER BY d.blocked_by_task_id ASC
+        """,
+        tuple(ids),
+    ).fetchall()
+    by_task: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_task.setdefault(int(r["task_id"]), []).append(_row_to_dict(r))
+    for t in tasks:
+        deps = by_task.get(int(t["id"]), [])
+        t["blocked_by"] = [int(d["blocked_by_task_id"]) for d in deps]
+        t["blocked_by_numbers"] = [d["task_number"] for d in deps]
+        unmet = [
+            {"id": int(d["blocked_by_task_id"]), "task_number": d["task_number"], "status": d["status"]}
+            for d in deps
+            if d["status"] != "done"
+        ]
+        t["unmet_blockers"] = unmet
+        t["is_blocked"] = len(unmet) > 0
+        t["is_ready"] = t.get("status") == "backlog" and len(unmet) == 0
+
+
 def _task_with_milestone(conn: sqlite3.Connection, task_id: int) -> dict[str, Any] | None:
     row = conn.execute(
         """
@@ -787,6 +895,7 @@ def _task_with_milestone(conn: sqlite3.Connection, task_id: int) -> dict[str, An
     limit = _get_max_review_rounds_conn(conn)
     used = _count_review_rounds(conn, task_id)
     d.update(_review_meta(used, limit))
+    _attach_dependencies_conn(conn, [d])
     return d
 
 
@@ -795,6 +904,7 @@ def get_settings() -> dict[str, Any]:
         return {
             "max_review_rounds": _get_max_review_rounds_conn(conn),
             "board_paused": _get_bool_setting(conn, "board_paused", False),
+            "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
         }
 
 
@@ -807,6 +917,7 @@ def update_settings(
     *,
     max_review_rounds: int | None = None,
     board_paused: bool | None = None,
+    auto_activate_unblocked: bool | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     with get_conn() as conn:
@@ -834,9 +945,21 @@ def update_settings(
                 """,
                 ("1" if board_paused else "0", now),
             )
+        if auto_activate_unblocked is not None:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('auto_activate_unblocked', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                ("1" if auto_activate_unblocked else "0", now),
+            )
         return {
             "max_review_rounds": _get_max_review_rounds_conn(conn),
             "board_paused": _get_bool_setting(conn, "board_paused", False),
+            "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
         }
 
 
@@ -1641,6 +1764,7 @@ def create_task(
     initial_status: str = "todo",
     capability_tags: str | list[str] | None = None,
     required_resources: str | list[str] | None = None,
+    blocked_by: str | list[int | str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, bool]:
     if initial_status not in ("backlog", "todo"):
         raise ValueError("initial_status must be 'backlog' or 'todo'.")
@@ -1648,6 +1772,7 @@ def create_task(
     assigned_clean = assigned_agent.strip() if assigned_agent and assigned_agent.strip() else None
     tags_str = _join_tags(capability_tags)
     res_str = _join_tags(required_resources)
+    blocker_ids = _parse_task_ids(blocked_by)
 
     with get_conn() as conn:
         m_row = conn.execute(
@@ -1700,6 +1825,8 @@ def create_task(
             ),
         )
         task_id = cur.lastrowid
+        if blocker_ids:
+            _set_task_dependencies_conn(conn, int(task_id), blocker_ids)
 
         msg: dict[str, Any] | None = None
         if initial_status == "todo":
@@ -1730,6 +1857,7 @@ def update_task(
     capability_tags: str | list[str] | None = None,
     assigned_agent: str | None = None,
     required_resources: str | list[str] | None = None,
+    blocked_by: str | list[int | str] | None = None,
 ) -> dict[str, Any]:
     """Update a backlog/todo task's details just-in-time before activating or claiming it."""
     now = utc_now()
@@ -1772,6 +1900,8 @@ def update_task(
             """,
             (new_title, new_desc, new_tags, new_res, new_assigned, now, task_id),
         )
+        if blocked_by is not None:
+            _set_task_dependencies_conn(conn, task_id, _parse_task_ids(blocked_by))
         updated = _task_with_milestone(conn, task_id)
         assert updated is not None
         return updated
@@ -1913,6 +2043,7 @@ def list_tasks(
             used = _count_review_rounds(conn, d["id"])
             d.update(_review_meta(used, limit))
             items.append(d)
+        _attach_dependencies_conn(conn, items)
         return items
 
 
@@ -1938,7 +2069,12 @@ def claim_task(task_id: int, agent: str, note: str | None = None) -> tuple[dict[
         if not existing:
             raise LookupError(f"Task {task_id} not found")
 
-        # Paused agents may continue fixing their current task (changes_requested),
+        unmet = existing.get("unmet_blockers") or []
+        if unmet:
+            blockers_txt = ", ".join(f"{b['task_number']} ({b['status']})" for b in unmet)
+            raise ValueError(
+                f"Task {existing['task_number']} is blocked by unfinished dependency task(s): {blockers_txt}."
+            )
         # but cannot claim new todo or parked on_hold tasks until resumed.
         if existing["status"] != "changes_requested":
             ag_row = conn.execute(
@@ -2743,6 +2879,7 @@ def get_board() -> dict[str, Any]:
         settings = {
             "max_review_rounds": limit,
             "board_paused": _get_bool_setting(conn, "board_paused", False),
+            "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
         }
 
         proposals = [
@@ -2775,6 +2912,7 @@ def get_board() -> dict[str, Any]:
         for ms in milestones:
             for t in ms["tasks"]:
                 t["leases"] = leases_by_task.get(int(t["id"]), [])
+        _attach_dependencies_conn(conn, [t for ms in milestones for t in ms["tasks"]])
 
         return {
             "milestones": milestones,
@@ -2950,6 +3088,87 @@ def close_task_threads(task_id: int, agent: str = "board") -> list[dict[str, Any
     return closed
 
 
+def handle_task_unblocked(
+    completed_task_id: int,
+    agent: str,
+) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """Return newly unblocked backlog tasks after completed_task_id hits done.
+
+    When settings.auto_activate_unblocked is true (and board is not paused), also promotes
+    them to 'todo' and returns (newly_unblocked_summaries, [(task, delegate_msg), ...]).
+    """
+    now = utc_now()
+    clean_agent = (agent or "").strip() or "supervisor"
+    with get_conn() as conn:
+        dep_rows = conn.execute(
+            """
+            SELECT t.id, t.task_number, t.title, t.description, t.assigned_agent, t.source_agent,
+                   t.status, m.number AS milestone_number, m.title AS milestone_title
+            FROM task_dependencies d
+            JOIN tasks t ON t.id = d.task_id
+            JOIN milestones m ON m.id = t.milestone_id
+            WHERE d.blocked_by_task_id = ? AND t.status = 'backlog'
+            ORDER BY m.number ASC, t.task_number ASC, t.id ASC
+            """,
+            (completed_task_id,),
+        ).fetchall()
+        newly_unblocked: list[dict[str, Any]] = []
+        auto_activated: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        if not dep_rows:
+            return newly_unblocked, auto_activated
+
+        board_paused = _get_bool_setting(conn, "board_paused", False)
+        auto_activate = _get_bool_setting(conn, "auto_activate_unblocked", False)
+        sup_paused = False
+        ag_row = conn.execute("SELECT paused FROM agents WHERE name = ?", (clean_agent,)).fetchone()
+        if ag_row and ag_row["paused"]:
+            sup_paused = True
+
+        for row in dep_rows:
+            unmet_row = conn.execute(
+                """
+                SELECT 1
+                FROM task_dependencies d2
+                JOIN tasks b ON b.id = d2.blocked_by_task_id
+                WHERE d2.task_id = ? AND b.status != 'done'
+                LIMIT 1
+                """,
+                (row["id"],),
+            ).fetchone()
+            if unmet_row is not None:
+                continue
+            summary = {
+                "id": int(row["id"]),
+                "task_number": row["task_number"],
+                "title": row["title"],
+                "assigned_agent": row["assigned_agent"],
+                "source_agent": row["source_agent"],
+                "milestone_number": row["milestone_number"],
+                "milestone_title": row["milestone_title"],
+            }
+            newly_unblocked.append(summary)
+
+            if auto_activate and not board_paused and not sup_paused:
+                target = row["assigned_agent"] or "any"
+                conn.execute(
+                    "UPDATE tasks SET status = 'todo', updated_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+                body = (row["description"] or "").strip() or f"Auto-activated after dependency {completed_task_id} completed: {row['title']}"
+                m_cur = conn.execute(
+                    """
+                    INSERT INTO messages (task_id, from_agent, to_agent, kind, body, created_at)
+                    VALUES (?, ?, ?, 'delegate', ?, ?)
+                    """,
+                    (row["id"], clean_agent, target, body, now),
+                )
+                t_full = _task_with_milestone(conn, int(row["id"]))
+                m_dict = _row_to_dict(conn.execute("SELECT * FROM messages WHERE id = ?", (m_cur.lastrowid,)).fetchone())
+                if t_full:
+                    auto_activated.append((t_full, m_dict))
+        return newly_unblocked, auto_activated
+
+
 def set_thread_status(thread_key: str, *, status: str, agent: str) -> dict[str, Any]:
     clean_key = (thread_key or "").strip()
     clean_agent = (agent or "").strip() or "human"
@@ -3065,6 +3284,14 @@ def reset_board(
             )
             conn.execute(
                 "UPDATE settings SET value = '0', updated_at = ? WHERE key = 'board_paused'",
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('auto_activate_unblocked', '0', ?)
+                ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at
+                """,
                 (now,),
             )
             cleared.append("settings")
