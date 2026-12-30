@@ -522,15 +522,15 @@ def _parse_iso_utc(value: str | None) -> datetime | None:
         return None
 
 
-SUPERVISOR_ACTIONABLE_KINDS = {"review_request", "question", "error"}
+SUPERVISOR_ACTIONABLE_KINDS = {"review_request", "question", "answer", "error"}
 
 
 def _is_supervisor_actionable(msg: dict[str, Any]) -> bool:
     kind = (msg.get("kind") or "").strip().lower()
-    if kind in SUPERVISOR_ACTIONABLE_KINDS:
+    sender = (msg.get("from_agent") or "").strip().lower()
+    if sender == "human" or kind in SUPERVISOR_ACTIONABLE_KINDS:
         return True
     if kind == "status":
-        sender = (msg.get("from_agent") or "").strip().lower()
         body_low = (msg.get("body") or "").lower()
         if sender == "board" or "on_hold" in body_low:
             return True
