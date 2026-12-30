@@ -22,13 +22,13 @@ Works with any MCP-compatible or HTTP-capable agents—coding, research, QA, doc
 
 Running multiple AI agents by hand quickly breaks down in practice:
 
-✅ **Cut token & quota waste:** Idle chat loops, full-prompt 429 retries, and giant single-agent contexts burn paid limits fast. AICrewDeck uses zero-idle long-poll runners, lightweight `ping → pong` quota probes, and lets you pair a high-reasoning supervisor with cheaper or free-tier workers based on real performance metrics.
+✅ **Cut token & quota waste:** Idle chat loops, full-prompt 429 retries, and giant single-agent contexts burn paid limits fast. AICrewDeck uses zero-idle long-poll runners, auto-rotating supervisor sessions, lightweight `ping → pong` quota probes, and lets you pair a high-reasoning supervisor with cheaper or free-tier workers based on real performance metrics.
 
-✅ **Stop agents overwriting each other:** Parallel agents in one folder break builds and tangle diffs. Each task automatically gets its own isolated git worktree and fast-forward merges only after approval.
+✅ **Stop agents colliding:** Parallel agents break builds, fight over shared tools/ports, or start dependent work too early. Each task gets an isolated git worktree (auto-merged only after approval), explicit **DAG dependencies (`blocked_by`)**, and managed **resource leases & port pools** that auto-release on exit or crash—with `--cmd-timeout` to stop hung commands.
 
 ✅ **Built-in quality gate & memory:** Agents declare themselves "done", lose context on crashes or pauses, or loop forever on nitpicks. AICrewDeck enforces a supervisor review loop with a round cap, checkpoints partial work on interruption, and stores the full backlog in SQLite so any session can resume cleanly.
 
-✅ **Zero vendor lock-in & full visibility:** Works with any MCP- or CLI-based agent—and streams live output, presence, timing diagrams, pause controls, and rule approvals straight to a local web UI.
+✅ **Zero vendor lock-in & one-deck control:** Works with any MCP- or CLI-based agent. Optionally start and stop managed runners right from the browser—no juggling terminals—with a per-agent `>_` live console, instant ~3s SSE presence, unified threaded messages & alerts, pause controls, timing diagrams, and live rule approvals.
 
 ## Key Features
 
