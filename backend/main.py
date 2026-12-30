@@ -306,6 +306,11 @@ class DirectMessageReadRequest(BaseModel):
     to_agent: str | None = None
 
 
+class ThreadStatusRequest(BaseModel):
+    thread_key: str = Field(..., min_length=1)
+    agent: str = "human"
+
+
 async def _wait_with_disconnect(
     request: Request,
     waiter: asyncio.Event,
@@ -434,6 +439,26 @@ def delete_direct_message(message_id: int):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     hub.broadcast("direct_message_deleted", {"id": message_id})
     return {"ok": True, "id": message_id}
+
+
+@app.post("/api/threads/close")
+def close_thread(payload: ThreadStatusRequest):
+    try:
+        state = db.set_thread_status(payload.thread_key, status="closed", agent=payload.agent)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("thread_updated", {"thread_key": payload.thread_key, "state": state})
+    return {"thread": state}
+
+
+@app.post("/api/threads/reopen")
+def reopen_thread(payload: ThreadStatusRequest):
+    try:
+        state = db.set_thread_status(payload.thread_key, status="open", agent=payload.agent)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("thread_updated", {"thread_key": payload.thread_key, "state": state})
+    return {"thread": state}
 
 
 # ---------- Handshake Rules & Agents ----------

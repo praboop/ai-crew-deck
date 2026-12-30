@@ -182,6 +182,32 @@ export async function markDirectMessagesRead(payload) {
   return res.json();
 }
 
+export async function closeThread(threadKey, agent = "human") {
+  const res = await fetch("/api/threads/close", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ thread_key: threadKey, agent }),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to close thread (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function reopenThread(threadKey, agent = "human") {
+  const res = await fetch("/api/threads/reopen", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ thread_key: threadKey, agent }),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to reopen thread (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function deleteDirectMessage(messageId) {
   const res = await fetch(`/api/messages/direct/${messageId}`, {
     method: "DELETE",
@@ -310,6 +336,7 @@ export function subscribeEvents(handlers, onStatusChange) {
     "direct_message_created",
     "direct_messages_read",
     "direct_message_deleted",
+    "thread_updated",
     "board_reset",
     "rules_updated",
     "proposal_created",

@@ -702,6 +702,19 @@ async def release_resource(
 
 
 @mcp.tool()
+async def close_thread(thread_key: str, agent: str = "") -> dict[str, Any]:
+    """Close a resolved human escalation or direct-message thread (e.g. 'task:<task_id>:<root_msg_id>' or 'dm:<root_id>')."""
+    return await _request(
+        "POST",
+        "/api/threads/close",
+        json_body={
+            "thread_key": thread_key,
+            "agent": (agent or DEFAULT_AGENT or "supervisor").strip(),
+        },
+    )
+
+
+@mcp.tool()
 async def wait_for_updates(
     agent: str,
     since_id: int = 0,

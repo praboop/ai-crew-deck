@@ -1429,6 +1429,23 @@ body {
   color: #fca5a5;
 }
 
+.thread-replies {
+  margin-top: 6px;
+  padding-top: 6px;
+  padding-left: 10px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+  border-left: 2px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.thread-reply-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .inline-task-reply {
   display: flex;
   gap: 6px;

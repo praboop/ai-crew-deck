@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   activateTask,
   approveRuleProposal,
+  closeThread,
   createTask,
   deleteAgent,
   deleteDirectMessage,
@@ -15,6 +16,7 @@ import {
   postMessage,
   rejectRuleProposal,
   releaseResource,
+  reopenThread,
   resetBoard,
   resetRules,
   resumeAgent,
@@ -2747,8 +2749,9 @@ function InboxDrawer({
   initialTab,
   initialRecipient,
   attentionItems,
-  humanTaskMessages,
+  taskThreads,
   directMessages,
+  threadStates,
   agents,
   onClose,
   onJumpTask,
@@ -2756,10 +2759,12 @@ function InboxDrawer({
   onSendDirect,
   onDeleteDirect,
   onReplyTask,
+  onCloseThread,
+  onReopenThread,
   onMarkDirectRead,
 }) {
   const [filter, setFilter] = useState(
-    initialTab === "attention" ? "action" : initialTab === "direct" ? "direct" : "all"
+    initialTab === "attention" ? "action" : "open"
   );
   const defaultTo =
     initialRecipient ||
@@ -2773,21 +2778,19 @@ function InboxDrawer({
   const [taskReplyText, setTaskReplyText] = useState("");
   const [sending, setSending] = useState(false);
   const [sendingTask, setSendingTask] = useState(false);
-  const [highlightDmId, setHighlightDmId] = useState(null);
-  const dmRefs = useRef({});
   const composeRef = useRef(null);
 
   useEffect(() => {
     if (initialRecipient) {
       setToAgent(initialRecipient);
-      setFilter("all");
+      setFilter("open");
       composeRef.current?.focus();
     }
   }, [initialRecipient]);
 
-  // Mark incoming human-addressed direct messages as read when visible in All or Direct.
+  // Mark incoming human-addressed direct messages as read when visible in Open.
   useEffect(() => {
-    if (filter === "all" || filter === "direct") {
+    if (filter === "open") {
       const unreadIds = directMessages
         .filter((m) => m.to_agent === "human" && !m.read_at)
         .map((m) => m.id);
@@ -2803,6 +2806,46 @@ function InboxDrawer({
     return map;
   }, [directMessages]);
 
+  const dmThreads = useMemo(() => {
+    const findRootId = (dm) => {
+      let cur = dm;
+      const seen = new Set();
+      while (cur?.reply_to_id && dmById[cur.reply_to_id] && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        cur = dmById[cur.reply_to_id];
+      }
+      return cur.id;
+    };
+    const groups = new Map();
+    for (const m of directMessages) {
+      const rootId = findRootId(m);
+      if (!groups.has(rootId)) groups.set(rootId, []);
+      groups.get(rootId).push(m);
+    }
+    const threads = [];
+    for (const [rootId, list] of groups.entries()) {
+      list.sort((a, b) => a.id - b.id);
+      const root = list[0];
+      const replies = list.slice(1);
+      const key = `dm:${rootId}`;
+      const st = threadStates?.[key];
+      const isClosed = st?.status === "closed";
+      const last = list[list.length - 1];
+      threads.push({
+        streamKey: key,
+        threadKey: key,
+        streamType: "dm_thread",
+        root,
+        replies,
+        isClosed,
+        closedBy: st?.closed_by,
+        closedAt: st?.closed_at,
+        ts: Date.parse(last.created_at || "") || 0,
+      });
+    }
+    return threads;
+  }, [directMessages, dmById, threadStates]);
+
   const recipients = useMemo(() => {
     const names = new Set(["supervisor"]);
     for (const a of agents) names.add(a.name);
@@ -2812,66 +2855,52 @@ function InboxDrawer({
 
   const targetAgentObj = agents.find((a) => a.name === toAgent);
   const nonDirectAttention = useMemo(
-    () => attentionItems.filter((item) => item.type !== "direct"),
+    () => attentionItems.filter((item) => item.type !== "direct" && item.type !== "task_msg"),
     [attentionItems]
   );
 
-  // Build unified stream ordered chronologically.
-  // 'All' keeps answered human task messages visible (normal weight) so replies never vanish!
-  const unifiedItems = useMemo(() => {
-    const items = [];
-    if (filter === "action") {
-      for (const a of nonDirectAttention) {
-        items.push({
-          streamKey: a.key,
-          streamType: "action",
-          ts: Date.parse(a.createdAt || "") || 0,
-          item: a,
-        });
-      }
-    } else if (filter === "all") {
-      const seenMsgIds = new Set();
-      for (const a of nonDirectAttention) {
-        if (a.type === "task_msg" && a.messageId) {
-          seenMsgIds.add(a.messageId);
-        }
-        items.push({
-          streamKey: a.key,
-          streamType: "action",
-          ts: Date.parse(a.createdAt || "") || 0,
-          item: a,
-        });
-      }
-      for (const hm of humanTaskMessages || []) {
-        if (seenMsgIds.has(hm.messageId)) continue;
-        items.push({
-          streamKey: hm.key,
-          streamType: "task_history",
-          ts: Date.parse(hm.createdAt || "") || 0,
-          item: hm,
-        });
-      }
-    }
-    if (filter === "all" || filter === "direct") {
-      for (const dm of directMessages) {
-        items.push({
-          streamKey: `dm-${dm.id}`,
-          streamType: "dm",
-          ts: Date.parse(dm.created_at || "") || 0,
-          dm,
-        });
-      }
-    }
-    return items.sort((a, b) => a.ts - b.ts);
-  }, [filter, nonDirectAttention, humanTaskMessages, directMessages]);
+  const openTaskCount = (taskThreads || []).filter((t) => !t.isClosed).length;
+  const openDmCount = dmThreads.filter((t) => !t.isClosed).length;
+  const closedCount =
+    (taskThreads || []).filter((t) => t.isClosed).length +
+    dmThreads.filter((t) => t.isClosed).length;
+  const needsActionCount = attentionItems.filter((item) => item.type !== "direct").length;
 
-  function scrollToDm(dmId) {
-    const el = dmRefs.current[dmId];
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    setHighlightDmId(dmId);
-    setTimeout(() => setHighlightDmId((cur) => (cur === dmId ? null : cur)), 2200);
-  }
+  const visibleEntries = useMemo(() => {
+    const out = [];
+    if (filter === "action") {
+      for (const t of taskThreads || []) {
+        if (!t.isClosed && !t.answered) {
+          out.push({ streamKey: t.threadKey, streamType: "task_thread", ts: t.ts, thread: t });
+        }
+      }
+      for (const a of nonDirectAttention) {
+        out.push({ streamKey: a.key, streamType: "action", ts: Date.parse(a.createdAt || "") || 0, item: a });
+      }
+    } else if (filter === "closed") {
+      for (const t of taskThreads || []) {
+        if (t.isClosed) {
+          out.push({ streamKey: t.threadKey, streamType: "task_thread", ts: t.ts, thread: t });
+        }
+      }
+      for (const dt of dmThreads) {
+        if (dt.isClosed) out.push(dt);
+      }
+    } else {
+      for (const t of taskThreads || []) {
+        if (!t.isClosed) {
+          out.push({ streamKey: t.threadKey, streamType: "task_thread", ts: t.ts, thread: t });
+        }
+      }
+      for (const dt of dmThreads) {
+        if (!dt.isClosed) out.push(dt);
+      }
+      for (const a of nonDirectAttention) {
+        out.push({ streamKey: a.key, streamType: "action", ts: Date.parse(a.createdAt || "") || 0, item: a });
+      }
+    }
+    return out.sort((a, b) => a.ts - b.ts);
+  }, [filter, taskThreads, dmThreads, nonDirectAttention]);
 
   function startReplyDm(dm) {
     setReplyTo(dm);
@@ -2899,15 +2928,15 @@ function InboxDrawer({
     }
   }
 
-  async function handleSendTaskReply(e, item) {
+  async function handleSendTaskReply(e, thread) {
     e.preventDefault();
     const trimmed = taskReplyText.trim();
-    if (!trimmed || sendingTask || !item.taskId) return;
+    if (!trimmed || sendingTask || !thread.taskId) return;
     setSendingTask(true);
     try {
-      await onReplyTask(item.taskId, {
+      await onReplyTask(thread.taskId, {
         from_agent: "human",
-        to_agent: item.fromAgent || "supervisor",
+        to_agent: thread.root.from_agent || "supervisor",
         kind: "answer",
         body: trimmed,
       });
@@ -2918,7 +2947,7 @@ function InboxDrawer({
     }
   }
 
-  const clip = (text, n = 72) => {
+  const clip = (text, n = 56) => {
     const s = String(text || "").replace(/\s+/g, " ").trim();
     return s.length > n ? `${s.slice(0, n)}…` : s;
   };
@@ -2932,160 +2961,244 @@ function InboxDrawer({
         </div>
 
         <div className="drawer-tabs">
-          <button type="button" className={`rules-tab ${filter === "all" ? "active" : ""}`} onClick={() => setFilter("all")}>
-            All
+          <button type="button" className={`rules-tab ${filter === "open" ? "active" : ""}`} onClick={() => setFilter("open")}>
+            Open {openTaskCount + openDmCount + nonDirectAttention.length > 0 ? `(${openTaskCount + openDmCount + nonDirectAttention.length})` : ""}
           </button>
           <button type="button" className={`rules-tab ${filter === "action" ? "active" : ""}`} onClick={() => setFilter("action")}>
-            Needs Action {nonDirectAttention.length > 0 ? `(${nonDirectAttention.length})` : ""}
+            Needs Action {needsActionCount > 0 ? `(${needsActionCount})` : ""}
           </button>
-          <button type="button" className={`rules-tab ${filter === "direct" ? "active" : ""}`} onClick={() => setFilter("direct")}>
-            Direct {directMessages.length > 0 ? `(${directMessages.length})` : ""}
+          <button type="button" className={`rules-tab ${filter === "closed" ? "active" : ""}`} onClick={() => setFilter("closed")}>
+            Closed {closedCount > 0 ? `(${closedCount})` : ""}
           </button>
         </div>
 
         <div className="drawer-body">
-          {unifiedItems.length === 0 ? (
+          {visibleEntries.length === 0 ? (
             <p className="rules-subtitle" style={{ margin: "12px 0" }}>
-              All clear — no messages or escalations here yet. Send a direct note below to any agent (online or offline).
+              {filter === "closed"
+                ? "No closed threads yet."
+                : "All clear — no open threads here. Send a direct note below to any agent (online or offline)."}
             </p>
           ) : (
-            unifiedItems.map((entry) => {
-              if (entry.streamType === "dm") {
-                const m = entry.dm;
-                const isUnread = !m.read_at;
-                const parent = m.reply_to_id ? dmById[m.reply_to_id] : null;
-                const isOutgoing = m.from_agent === "human";
+            visibleEntries.map((entry) => {
+              if (entry.streamType === "dm_thread") {
+                const { root, replies, threadKey, isClosed, closedBy } = entry;
+                const rootUnread = !root.read_at;
+                const rootOut = root.from_agent === "human";
                 return (
                   <div
                     key={entry.streamKey}
-                    ref={(el) => {
-                      if (el) dmRefs.current[m.id] = el;
-                    }}
-                    className={`unified-msg ${isOutgoing ? "outgoing" : "incoming"} ${isUnread ? "is-unread" : "is-read"} ${highlightDmId === m.id ? "msg-highlighted" : ""}`}
+                    className={`unified-msg thread-card ${rootOut ? "outgoing" : "incoming"} ${rootUnread && !isClosed ? "is-unread" : "is-read"}`}
                   >
-                    {parent && (
-                      <button
-                        type="button"
-                        className="quote-reply-bar"
-                        onClick={() => scrollToDm(parent.id)}
-                        title="Jump to parent message"
-                      >
-                        ↳ <strong>{parent.from_agent}</strong>: {clip(parent.body)}
-                      </button>
-                    )}
                     <div className="msg-meta">
                       <span className="msg-route">
-                        <span>{m.from_agent}</span>
+                        <span>{root.from_agent}</span>
                         <span className="msg-arrow">→</span>
-                        <span>{m.to_agent}</span>
+                        <span>{root.to_agent}</span>
                       </span>
                       <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <span>{formatTime(m.created_at)}</span>
-                        {isUnread ? (
-                          <span className="dm-state-unread" title={isOutgoing ? "Queued until the agent checks in" : "Unread"}>
-                            {isOutgoing ? "⏳ queued" : "●"}
-                          </span>
+                        <span>{formatTime(root.created_at)}</span>
+                        {rootUnread ? (
+                          <span className="dm-state-unread">{rootOut ? "⏳ queued" : "●"}</span>
                         ) : (
-                          <span className="dm-state-read" title={`Delivered / read at ${formatTime(m.read_at)}`}>
-                            ✓✓
-                          </span>
+                          <span className="dm-state-read" title={`Delivered / read at ${formatTime(root.read_at)}`}>✓✓</span>
                         )}
                       </span>
                     </div>
-                    <p className={`msg-text ${isUnread ? "msg-text-unread" : ""}`}>{m.body}</p>
+                    <p className={`msg-text ${rootUnread && !isClosed ? "msg-text-unread" : ""}`}>{root.body}</p>
                     <div className="unified-msg-actions">
-                      <button type="button" className="tiny-link-btn" onClick={() => startReplyDm(m)}>
-                        ↩ Reply
-                      </button>
-                      {isOutgoing && isUnread && onDeleteDirect && (
+                      {!isClosed && (
+                        <button type="button" className="tiny-link-btn" onClick={() => startReplyDm(root)}>
+                          ↩ Reply
+                        </button>
+                      )}
+                      {rootOut && rootUnread && onDeleteDirect && (
                         <button
                           type="button"
                           className="tiny-link-btn tiny-danger-btn"
                           onClick={async () => {
-                            await onDeleteDirect(m.id);
-                            if (replyTo?.id === m.id) setReplyTo(null);
+                            await onDeleteDirect(root.id);
+                            if (replyTo?.id === root.id) setReplyTo(null);
                           }}
-                          title="Cancel and delete this queued message before the agent reads it"
                         >
                           Delete
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="tiny-link-btn"
+                        style={{ marginLeft: "auto" }}
+                        onClick={() => (isClosed ? onReopenThread(threadKey) : onCloseThread(threadKey))}
+                        title={isClosed ? `Closed by ${closedBy || "human"}` : "Close thread"}
+                      >
+                        {isClosed ? "Reopen" : "Close ✓"}
+                      </button>
                     </div>
+
+                    {replies.length > 0 && (
+                      <div className="thread-replies">
+                        {replies.map((r) => {
+                          const rUnread = !r.read_at;
+                          const rOut = r.from_agent === "human";
+                          return (
+                            <div key={r.id} className="thread-reply-row">
+                              <div className="msg-meta">
+                                <span className="msg-route">
+                                  <span>{r.from_agent}</span>
+                                  <span className="msg-arrow">→</span>
+                                  <span>{r.to_agent}</span>
+                                </span>
+                                <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                  <span>{formatTime(r.created_at)}</span>
+                                  {rUnread ? (
+                                    <span className="dm-state-unread">{rOut ? "⏳ queued" : "●"}</span>
+                                  ) : (
+                                    <span className="dm-state-read" title={`Delivered / read at ${formatTime(r.read_at)}`}>✓✓</span>
+                                  )}
+                                </span>
+                              </div>
+                              <p className={`msg-text ${rUnread && !isClosed ? "msg-text-unread" : ""}`}>{r.body}</p>
+                              {rOut && rUnread && onDeleteDirect && (
+                                <div className="unified-msg-actions">
+                                  <button
+                                    type="button"
+                                    className="tiny-link-btn tiny-danger-btn"
+                                    onClick={async () => {
+                                      await onDeleteDirect(r.id);
+                                      if (replyTo?.id === r.id) setReplyTo(null);
+                                    }}
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (entry.streamType === "task_thread") {
+                const t = entry.thread;
+                const isReplyingHere = activeTaskReplyKey === t.threadKey;
+                return (
+                  <div
+                    key={entry.streamKey}
+                    className={`unified-msg thread-card ${!t.answered && !t.isClosed ? "escalation is-unread" : "incoming is-read"}`}
+                  >
+                    <div className="msg-meta">
+                      <span className="msg-route">
+                        <span className="task-badge-inline">{t.taskNumber}</span>
+                        <span>
+                          {t.root.from_agent} <span className="msg-arrow">→</span> {t.root.to_agent}
+                        </span>
+                      </span>
+                      <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span>{formatTime(t.root.created_at)}</span>
+                        {t.answered && !t.isClosed && (
+                          <span className="dm-state-read" title="Replied on task">✓ replied</span>
+                        )}
+                      </span>
+                    </div>
+                    <p className={`msg-text ${!t.answered && !t.isClosed ? "msg-text-unread" : ""}`}>{t.root.body}</p>
+
+                    {t.replies.length > 0 && (
+                      <div className="thread-replies">
+                        {t.replies.map((r) => (
+                          <div key={r.id} className="thread-reply-row">
+                            <div className="msg-meta">
+                              <span className="msg-route">
+                                <span>{r.from_agent}</span>
+                                <span className="msg-arrow">→</span>
+                                <span>{r.to_agent}</span>
+                              </span>
+                              <span className="msg-time">{formatTime(r.created_at)}</span>
+                            </div>
+                            <p className="msg-text">{r.body}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="unified-msg-actions">
+                      {!t.isClosed && (
+                        <button
+                          type="button"
+                          className="tiny-link-btn"
+                          onClick={() => {
+                            setActiveTaskReplyKey(isReplyingHere ? null : t.threadKey);
+                            setTaskReplyText("");
+                          }}
+                        >
+                          {isReplyingHere ? "Cancel" : "↩ Reply"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="tiny-link-btn"
+                        onClick={() => {
+                          onClose();
+                          onJumpTask(t.taskId, t.root.id);
+                        }}
+                      >
+                        Open task →
+                      </button>
+                      <button
+                        type="button"
+                        className="tiny-link-btn"
+                        style={{ marginLeft: "auto" }}
+                        onClick={() => (t.isClosed ? onReopenThread(t.threadKey) : onCloseThread(t.threadKey))}
+                        title={t.isClosed ? `Closed by ${t.closedBy || "human"}` : "Close thread"}
+                      >
+                        {t.isClosed ? "Reopen" : "Close ✓"}
+                      </button>
+                    </div>
+
+                    {!t.isClosed && isReplyingHere && (
+                      <form className="inline-task-reply" onSubmit={(e) => handleSendTaskReply(e, t)}>
+                        <input
+                          type="text"
+                          autoFocus
+                          value={taskReplyText}
+                          onChange={(e) => setTaskReplyText(e.target.value)}
+                          placeholder={`Reply on ${t.taskNumber} thread...`}
+                        />
+                        <button type="submit" className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 11.5 }} disabled={sendingTask || !taskReplyText.trim()}>
+                          {sendingTask ? "..." : "Send"}
+                        </button>
+                      </form>
+                    )}
                   </div>
                 );
               }
 
               const item = entry.item;
-              const isHistory = entry.streamType === "task_history";
-              const isTaskMsg = (item.type === "task_msg" || isHistory) && item.taskId;
-              const isOutgoingTask = isHistory && item.fromAgent === "human";
-              const isReplyingHere = activeTaskReplyKey === item.key;
               return (
-                <div
-                  key={entry.streamKey}
-                  className={`unified-msg ${isHistory ? (isOutgoingTask ? "outgoing is-read" : "incoming is-read") : "escalation is-unread"} ${item.cls || ""}`}
-                >
+                <div key={entry.streamKey} className={`unified-msg escalation is-unread ${item.cls || ""}`}>
                   <div className="msg-meta">
                     <span className="msg-route">
                       {item.taskNumber && <span className="task-badge-inline">{item.taskNumber}</span>}
-                      {isHistory ? (
-                        <span>
-                          {item.fromAgent} <span className="msg-arrow">→</span> {item.toAgent}
-                        </span>
-                      ) : (
-                        <strong>{item.title}</strong>
-                      )}
+                      <strong>{item.title}</strong>
                     </span>
-                    <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <span>{item.timeLabel}</span>
-                      {isHistory && !isOutgoingTask && item.answered && (
-                        <span className="dm-state-read" title="Answered on task">✓ answered</span>
-                      )}
-                    </span>
+                    <span className="msg-time">{item.timeLabel}</span>
                   </div>
-                  <p className={`msg-text ${isHistory ? "" : "msg-text-unread"}`}>{item.body}</p>
+                  <p className="msg-text msg-text-unread">{item.body}</p>
                   <div className="unified-msg-actions">
-                    {isTaskMsg && !isOutgoingTask && (
-                      <button
-                        type="button"
-                        className="tiny-link-btn"
-                        onClick={() => {
-                          setActiveTaskReplyKey(isReplyingHere ? null : item.key);
-                          setTaskReplyText("");
-                        }}
-                      >
-                        {isReplyingHere ? "Cancel" : "↩ Reply on task"}
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="tiny-link-btn"
                       onClick={() => {
                         onClose();
-                        if (item.type === "proposal") {
-                          onOpenProposals();
-                        } else {
-                          onJumpTask(item.taskId, item.messageId);
-                        }
+                        if (item.type === "proposal") onOpenProposals();
+                        else onJumpTask(item.taskId, item.messageId);
                       }}
                     >
                       {item.type === "proposal" ? "Review rule →" : "Open task →"}
                     </button>
                   </div>
-                  {isTaskMsg && isReplyingHere && (
-                    <form className="inline-task-reply" onSubmit={(e) => handleSendTaskReply(e, item)}>
-                      <input
-                        type="text"
-                        autoFocus
-                        value={taskReplyText}
-                        onChange={(e) => setTaskReplyText(e.target.value)}
-                        placeholder={`Reply on ${item.taskNumber || "task"} to ${item.fromAgent || "supervisor"}...`}
-                      />
-                      <button type="submit" className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 11.5 }} disabled={sendingTask || !taskReplyText.trim()}>
-                        {sendingTask ? "..." : "Send"}
-                      </button>
-                    </form>
-                  )}
                 </div>
               );
             })
@@ -3096,7 +3209,7 @@ function InboxDrawer({
           {replyTo && (
             <div className="reply-preview-chip">
               <span>
-                ↳ Replying to <strong>{replyTo.from_agent}</strong>: {clip(replyTo.body, 56)}
+                ↳ Replying in thread to <strong>{replyTo.from_agent}</strong>: {clip(replyTo.body)}
               </span>
               <button type="button" className="tiny-link-btn" onClick={() => setReplyTo(null)} aria-label="Cancel reply">
                 ×
@@ -3128,11 +3241,11 @@ function InboxDrawer({
             ref={composeRef}
             value={body}
             onChange={(e) => setBody(e.target.value)}
-            placeholder={`Write a direct note to ${toAgent || "agent"}...`}
+            placeholder={replyTo ? "Write your thread reply..." : `Start a new direct thread with ${toAgent || "agent"}...`}
           />
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button type="submit" className="btn btn-primary" disabled={sending || !body.trim() || !toAgent.trim()}>
-              {sending ? "Sending..." : replyTo ? "Send Reply" : "Send Direct Message"}
+              {sending ? "Sending..." : replyTo ? "Reply in Thread" : "Send Direct Message"}
             </button>
           </div>
         </form>
@@ -3504,6 +3617,7 @@ export default function App() {
   const [rules, setRules] = useState({ version: 1, scopes: {} });
   const [proposals, setProposals] = useState([]);
   const [directMessages, setDirectMessages] = useState([]);
+  const [threadStates, setThreadStates] = useState({});
   const [docsSynced, setDocsSynced] = useState(false);
   const [settings, setSettings] = useState({ max_review_rounds: 5, board_paused: false });
   const [agents, setAgents] = useState([]);
@@ -3575,6 +3689,7 @@ export default function App() {
       if (data.rules) setRules(data.rules);
       if (data.rule_proposals) setProposals(data.rule_proposals);
       if (data.direct_messages) setDirectMessages(data.direct_messages);
+      if (data.thread_states) setThreadStates(data.thread_states);
       setDocsSynced(!!data.docs_synced);
       if (data.settings) setSettings(data.settings);
       if (data.agents) setAgents(data.agents);
@@ -3668,6 +3783,10 @@ export default function App() {
         direct_message_deleted: ({ id }) => {
           if (id === undefined || id === null) return;
           setDirectMessages((prev) => prev.filter((m) => m.id !== id));
+        },
+        thread_updated: ({ thread_key, state }) => {
+          if (!thread_key || !state) return;
+          setThreadStates((prev) => ({ ...prev, [thread_key]: state }));
         },
         rules_updated: ({ rules: nextRules, agents: nextAgents }) => {
           if (nextRules) setRules(nextRules);
@@ -3802,7 +3921,8 @@ export default function App() {
       if (lastHumanIdx !== undefined) {
         const humanMsg = msgs[lastHumanIdx];
         const answeredAfter = msgs.slice(lastHumanIdx + 1).some((m) => m.from_agent === "human");
-        if (!answeredAfter) {
+        const tKey = `task:${t.id}:${humanMsg.id}`;
+        if (!answeredAfter && threadStates?.[tKey]?.status !== "closed") {
           items.push({
             key: `msg-${humanMsg.id}`,
             type: "task_msg",
@@ -3861,34 +3981,42 @@ export default function App() {
       }
     }
     return items;
-  }, [allTasks, agents, directMessages, proposals]);
+  }, [allTasks, agents, directMessages, proposals, threadStates]);
 
-  // Recent task messages involving human (kept visible in All view even after replying).
-  const humanTaskMessages = useMemo(() => {
+  // Grouped task escalation threads (root agent->human + subsequent human<->agent replies inside one card).
+  const taskThreads = useMemo(() => {
     const out = [];
     for (const t of allTasks) {
       const msgs = t.messages || [];
       for (let i = 0; i < msgs.length; i += 1) {
         const m = msgs[i];
-        if (m.to_agent !== "human" && m.from_agent !== "human") continue;
-        const answered = m.to_agent === "human" && msgs.slice(i + 1).some((x) => x.from_agent === "human");
+        if (m.to_agent !== "human" || m.from_agent === "human") continue;
+        const threadKey = `task:${t.id}:${m.id}`;
+        const st = threadStates?.[threadKey];
+        const replies = [];
+        for (let j = i + 1; j < msgs.length; j += 1) {
+          const nxt = msgs[j];
+          if (nxt.to_agent === "human" && nxt.from_agent !== "human") break;
+          if (nxt.from_agent === "human" || nxt.to_agent === "human") replies.push(nxt);
+        }
+        const answered = replies.some((r) => r.from_agent === "human");
+        const last = replies.length ? replies[replies.length - 1] : m;
         out.push({
-          key: `th-${m.id}`,
-          type: "task_msg",
+          threadKey,
           taskId: t.id,
           taskNumber: t.task_number,
-          messageId: m.id,
-          fromAgent: m.from_agent,
-          toAgent: m.to_agent,
-          body: m.body,
+          root: m,
+          replies,
           answered,
-          createdAt: m.created_at,
-          timeLabel: formatTime(m.created_at),
+          isClosed: st?.status === "closed",
+          closedBy: st?.closed_by,
+          closedAt: st?.closed_at,
+          ts: Date.parse(last.created_at || "") || 0,
         });
       }
     }
-    return out.sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || "")).slice(-50);
-  }, [allTasks]);
+    return out;
+  }, [allTasks, threadStates]);
 
   // Update browser tab title when attention items need human action
   useEffect(() => {
@@ -3931,6 +4059,26 @@ export default function App() {
       await markDirectMessagesRead({ ids });
     } catch {
       // Ignore read-receipt failures.
+    }
+  }, []);
+
+  const handleCloseThread = useCallback(async (threadKey) => {
+    try {
+      const res = await closeThread(threadKey, "human");
+      if (res.thread) setThreadStates((prev) => ({ ...prev, [threadKey]: res.thread }));
+      setError("");
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+
+  const handleReopenThread = useCallback(async (threadKey) => {
+    try {
+      const res = await reopenThread(threadKey, "human");
+      if (res.thread) setThreadStates((prev) => ({ ...prev, [threadKey]: res.thread }));
+      setError("");
+    } catch (err) {
+      setError(err.message);
     }
   }, []);
 
@@ -4090,7 +4238,7 @@ export default function App() {
             className={`icon-btn ${attentionItems.length > 0 ? "has-alert" : ""}`}
             onClick={() => {
               setInboxRecipient("");
-              setInboxInitTab("all");
+              setInboxInitTab("open");
               setShowInbox(true);
             }}
             title="Attention alerts & direct messages to agents"
@@ -4423,8 +4571,9 @@ export default function App() {
           initialTab={inboxInitTab}
           initialRecipient={inboxRecipient}
           attentionItems={attentionItems}
-          humanTaskMessages={humanTaskMessages}
+          taskThreads={taskThreads}
           directMessages={directMessages}
+          threadStates={threadStates}
           agents={agents}
           onClose={() => setShowInbox(false)}
           onJumpTask={handleJumpTask}
@@ -4432,6 +4581,8 @@ export default function App() {
           onSendDirect={handleSendDirect}
           onDeleteDirect={handleDeleteDirect}
           onReplyTask={handleSendMessage}
+          onCloseThread={handleCloseThread}
+          onReopenThread={handleReopenThread}
           onMarkDirectRead={handleMarkDirectRead}
         />
       )}

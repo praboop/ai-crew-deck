@@ -462,6 +462,14 @@ def init_db() -> None:
                 read_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS message_threads (
+                thread_key TEXT PRIMARY KEY,
+                status TEXT NOT NULL CHECK(status IN ('open','closed')) DEFAULT 'open',
+                closed_by TEXT,
+                closed_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS resources (
                 name TEXT PRIMARY KEY,
                 kind TEXT NOT NULL CHECK(kind IN ('lease','port_pool')) DEFAULT 'lease',
@@ -544,7 +552,14 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "required_resources" not in sup_row["content"] and "register_agent` or `wait_for_updates" in sup_row["content"]:
+            if sup_row and "close_thread" not in sup_row["content"] and "required_resources" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                for scope_key in ("shared", "supervisor"):
+                    conn.execute(
+                        "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = ?",
+                        (DEFAULT_RULES[scope_key], next_v, now, scope_key),
+                    )
+            elif sup_row and "required_resources" not in sup_row["content"] and "register_agent` or `wait_for_updates" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 for scope_key in ("shared", "supervisor", "worker"):
                     conn.execute(
@@ -2769,6 +2784,7 @@ def get_board() -> dict[str, Any]:
             "rules_version": rules["version"],
             "rule_proposals": proposals,
             "direct_messages": direct_messages,
+            "thread_states": _list_thread_states_conn(conn),
             "docs_synced": docs_synced,
             "settings": settings,
             "agents": agents,
@@ -2795,6 +2811,11 @@ def add_direct_message(
             ).fetchone()
             if not parent:
                 raise LookupError(f"Parent direct message {reply_to_id} not found.")
+            root_id = _find_dm_root_conn(conn, reply_to_id)
+            conn.execute(
+                "UPDATE message_threads SET status = 'open', closed_by = NULL, closed_at = NULL, updated_at = ? WHERE thread_key = ?",
+                (now, f"dm:{root_id}"),
+            )
         cur = conn.execute(
             """
             INSERT INTO direct_messages (from_agent, to_agent, body, reply_to_id, created_at)
@@ -2886,6 +2907,51 @@ def mark_direct_messages_read(ids: list[int] | None = None, to_agent: str | None
             )
             return cur.rowcount
         return 0
+
+
+def _list_thread_states_conn(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM message_threads").fetchall()
+    return {r["thread_key"]: _row_to_dict(r) for r in rows}
+
+
+def set_thread_status(thread_key: str, *, status: str, agent: str) -> dict[str, Any]:
+    clean_key = (thread_key or "").strip()
+    clean_agent = (agent or "").strip() or "human"
+    if not clean_key:
+        raise ValueError("thread_key is required.")
+    if status not in ("open", "closed"):
+        raise ValueError("status must be 'open' or 'closed'.")
+    now = utc_now()
+    closed_by = clean_agent if status == "closed" else None
+    closed_at = now if status == "closed" else None
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO message_threads (thread_key, status, closed_by, closed_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(thread_key) DO UPDATE SET
+                status = excluded.status,
+                closed_by = excluded.closed_by,
+                closed_at = excluded.closed_at,
+                updated_at = excluded.updated_at
+            """,
+            (clean_key, status, closed_by, closed_at, now),
+        )
+        row = conn.execute("SELECT * FROM message_threads WHERE thread_key = ?", (clean_key,)).fetchone()
+        assert row is not None
+        return _row_to_dict(row)
+
+
+def _find_dm_root_conn(conn: sqlite3.Connection, message_id: int) -> int:
+    curr = message_id
+    seen: set[int] = set()
+    while curr not in seen:
+        seen.add(curr)
+        row = conn.execute("SELECT reply_to_id FROM direct_messages WHERE id = ?", (curr,)).fetchone()
+        if not row or not row["reply_to_id"]:
+            return curr
+        curr = int(row["reply_to_id"])
+    return curr
 
 
 def delete_direct_message(message_id: int) -> bool:
