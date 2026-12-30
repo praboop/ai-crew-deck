@@ -539,6 +539,7 @@ def build_prompt(
     trigger_kind: str,
     trigger_body: str,
     rules_text: str,
+    direct_messages: list[dict[str, Any]] | None = None,
 ) -> str:
     messages = task.get("messages", [])
     history_lines = []
@@ -583,10 +584,19 @@ def build_prompt(
             f"- **Important:** Edit strictly inside `{task['worktree_path']}` and commit all changes on `{task['worktree_branch']}` before calling `submit_for_review`.\n\n"
         )
 
+    dm_block = ""
+    if direct_messages:
+        dm_lines = [
+            f"- [DM #{m.get('id', '?')}] {m.get('from_agent', 'human')} -> {m.get('to_agent', agent)}: {m.get('body', '')}"
+            for m in direct_messages
+        ]
+        dm_block = "## Direct Messages from Human (Read First)\n" + "\n".join(dm_lines) + "\n\n"
+
     return (
         f"You are worker `{agent}` operating in workspace `{workspace}` via the `ai-crew-deck` MCP tools.\n"
         f"This invocation is triggered by an outer runner script that handles waiting between turns.\n"
         f"Handle THIS single event and then exit the turn (do NOT loop on `wait_for_updates`).\n\n"
+        f"{dm_block}"
         f"## Task\n"
         f"- Task ID: {task['id']}\n"
         f"- Milestone: M{task['milestone_number']} ({task.get('milestone_title', '')})\n"
@@ -1051,6 +1061,7 @@ def process_event(
     trigger_body: str,
     rules_text: str,
     run_counts: dict[int, int],
+    direct_messages: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, bool, dict[str, Any] | None]:
     """Handle one actionable event. Returns (cli_invoked, interrupted, cooldown_info)."""
     wait_until_unpaused(client, args.agent)
@@ -1116,6 +1127,7 @@ def process_event(
         trigger_kind=trigger_kind,
         trigger_body=trigger_body,
         rules_text=rules_text,
+        direct_messages=direct_messages,
     )
     run_counts[task_id] = runs + 1
 
@@ -1376,6 +1388,7 @@ def _run_main_loop(
                         "tier": args.tier or None,
                         "capabilities": args.capabilities or None,
                         "notes": args.notes or None,
+                        "consume_direct": False,
                     },
                     timeout=5.0,
                 )
@@ -1424,6 +1437,7 @@ def _run_main_loop(
         handled_task_ids_on_boot: set[int] = set()
         pending_cooldown: dict[str, Any] | None = None
         current_task_id: int | None = None
+        pending_direct: list[dict[str, Any]] = []
 
         if _wait_while_agent_paused(client, args.agent):
             board = client.get("/api/board", timeout=15.0).json()
@@ -1689,6 +1703,9 @@ def _run_main_loop(
                 log("INFO", f"Reloaded live protocol rules v{rules_version}.")
 
             cursor = max(cursor, int(data.get("last_id", cursor)))
+            for dm in data.get("direct_messages", []) or []:
+                pending_direct.append(dm)
+                log("INFO", f"Direct message queued for next turn from {dm.get('from_agent', 'human')}: {str(dm.get('body', ''))[:160]}")
             messages = data.get("messages", [])
             for msg in messages:
                 kind = msg.get("kind", "")
@@ -1720,7 +1737,10 @@ def _run_main_loop(
                             trigger_body=msg.get("body", ""),
                             rules_text=rules_text,
                             run_counts=run_counts,
+                            direct_messages=pending_direct or None,
                         )
+                        if ran:
+                            pending_direct.clear()
                     except KeyboardInterrupt:
                         log("INFO", "Stopped.")
                         return 0

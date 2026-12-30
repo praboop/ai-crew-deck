@@ -174,6 +174,7 @@ class AgentRegisterRequest(BaseModel):
     tier: str | None = None
     capabilities: str | list[str] | None = None
     notes: str | None = None
+    consume_direct: bool = True
 
 
 class AgentProfileUpdateRequest(BaseModel):
@@ -491,11 +492,20 @@ def register_agent(payload: AgentRegisterRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     hub.broadcast("agent_updated", {"agent": agent})
-    return {
+    out: dict[str, Any] = {
         "agent": agent,
         "rules_version": rules["version"],
         "rules": rules,
     }
+    if payload.consume_direct:
+        direct_msgs = db.pop_unread_direct_messages(agent["name"])
+        if direct_msgs:
+            hub.broadcast(
+                "direct_messages_read",
+                {"ids": [m["id"] for m in direct_msgs], "to_agent": agent["name"], "count": len(direct_msgs)},
+            )
+            out["direct_messages"] = direct_msgs
+    return out
 
 
 @app.put("/api/agents/{name}/profile")

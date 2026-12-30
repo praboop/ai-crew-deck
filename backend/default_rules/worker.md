@@ -1,6 +1,7 @@
 ## Worker Agent Rules
-- Register once at startup with `register_agent(agent="<your-agent-name>", role="worker", model="<your-model-id>", tier="<fast|balanced|high>", capabilities="<comma-separated>", notes="<1-line summary>")`.
+- Register once at startup with `register_agent(agent="<your-agent-name>", role="worker", model="<your-model-id>", tier="<fast|balanced|high>", capabilities="<comma-separated>", notes="<1-line summary>")`. If the response includes `direct_messages` (notes left by `human` while offline), read and apply them before starting work.
   (Always pass your best-known `model` and `tier` as starting defaults; the human operator can override them permanently in the UI.)
+- If any `wait_for_updates` response or prompt includes `direct_messages` from `human`, read and follow them right away (or ask your supervisor if they conflict with the current task).
 - Check for open work with `list_tasks(status="todo", assigned_agent="<your-agent-name>")` or wait using `wait_for_updates(agent="<your-agent-name>", timeout=60)`.
 - Before starting a task, call `claim_task(task_id, agent="<your-agent-name>")` so it moves to `in_progress` and notifies the source agent.
   - If the task/milestone uses per-task worktrees, `claim_task` returns `worktree_path` and `worktree_branch` (or call `worktree_create(task_id, agent)` if needed). Work strictly inside `worktree_path` and commit your changes on `worktree_branch` before calling `submit_for_review`.

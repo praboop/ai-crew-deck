@@ -1298,7 +1298,7 @@ function WorktreeModal({ milestone, onClose, onSaved }) {
   );
 }
 
-function AgentProfileModal({ agent, onClose, onSaved, onRemoved }) {
+function AgentProfileModal({ agent, onClose, onSaved, onRemoved, onMessage }) {
   const [model, setModel] = useState(agent.model || "");
   const [tier, setTier] = useState(agent.tier || "");
   const [capabilities, setCapabilities] = useState((agent.capabilities || []).join(", "));
@@ -1417,7 +1417,22 @@ function AgentProfileModal({ agent, onClose, onSaved, onRemoved }) {
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>Agent Profile: {agent.name}</h2>
-          <span className={`agent-role ${agent.role}`}>{agent.role}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {onMessage && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "3px 9px", fontSize: 11.5 }}
+                onClick={() => {
+                  onClose();
+                  onMessage(agent.name);
+                }}
+              >
+                💬 Message
+              </button>
+            )}
+            <span className={`agent-role ${agent.role}`}>{agent.role}</span>
+          </div>
         </div>
         <p className="rules-subtitle">
           Prepopulated from agent handshake defaults. Saving here marks this profile as operator-overridden so re-registering won't overwrite your changes.
@@ -2386,6 +2401,15 @@ function AgentStrip({
             </button>
             <button
               type="button"
+              className="agent-dm-btn"
+              onClick={() => onMessageAgent(a.name)}
+              title={`Leave a direct message for ${a.name} (delivered on startup or next wakeup)`}
+              aria-label={`Message ${a.name}`}
+            >
+              💬
+            </button>
+            <button
+              type="button"
               className={`agent-pause-btn ${a.paused ? "paused" : ""}`}
               disabled={!!togglingAgentPause[a.name]}
               onClick={() => onTogglePause(a)}
@@ -2729,10 +2753,11 @@ function InboxDrawer({
   async function handleSend(e) {
     e.preventDefault();
     const trimmed = body.trim();
-    if (!trimmed || sending) return;
+    const recipient = toAgent.trim();
+    if (!trimmed || !recipient || sending) return;
     setSending(true);
     try {
-      await onSendDirect({ from_agent: "human", to_agent: toAgent, body: trimmed });
+      await onSendDirect({ from_agent: "human", to_agent: recipient, body: trimmed });
       setBody("");
     } finally {
       setSending(false);
@@ -2819,28 +2844,32 @@ function InboxDrawer({
             <form className="dm-compose" onSubmit={handleSend}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <label style={{ fontSize: 12, color: "var(--text-muted)" }}>To</label>
-                <select
+                <input
+                  list="dm-recipients"
                   value={toAgent}
                   onChange={(e) => setToAgent(e.target.value)}
+                  placeholder="agent name (e.g. supervisor)"
                   className="rail-select"
-                >
+                  style={{ flex: 1 }}
+                />
+                <datalist id="dm-recipients">
                   {recipients.map((name) => (
-                    <option key={name} value={name}>{name}</option>
+                    <option key={name} value={name} />
                   ))}
-                </select>
+                </datalist>
               </div>
-              {targetAgentObj?.role === "worker" && (
-                <span className="settings-hint">
-                  Tip: conversational MCP agents receive direct notes immediately; CLI runners deliver them on the next wake.
-                </span>
-              )}
+              <span className="settings-hint">
+                {targetAgentObj?.role === "worker"
+                  ? "Queued safely even if offline — conversational MCP agents get it on register/wait; CLI runners include it in their next task prompt."
+                  : "Queued safely even if offline — delivered immediately on register_agent or the next wait_for_updates."}
+              </span>
               <textarea
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
                 placeholder={`Write a direct note to ${toAgent} (e.g. milestone scope change)...`}
               />
               <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button type="submit" className="btn btn-primary" disabled={sending || !body.trim()}>
+                <button type="submit" className="btn btn-primary" disabled={sending || !body.trim() || !toAgent.trim()}>
                   {sending ? "Sending..." : "Send Direct Message"}
                 </button>
               </div>
@@ -3910,6 +3939,11 @@ export default function App() {
         <AgentProfileModal
           agent={editingAgent}
           onClose={() => setEditingAgent(null)}
+          onMessage={(name) => {
+            setInboxRecipient(name);
+            setInboxInitTab("direct");
+            setShowInbox(true);
+          }}
           onSaved={(updated) => {
             setAgents((prev) => prev.map((a) => (a.name === updated.name ? updated : a)));
             setEditingAgent((cur) => (cur && cur.name === updated.name ? updated : cur));
