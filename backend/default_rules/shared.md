@@ -19,4 +19,5 @@
 - Always pass the returned `last_id` back as `since_id` on your next `wait_for_updates` call so no message is missed.
 - Do not busy-poll in tight loops. Use `wait_for_updates` (long-poll, default `timeout=60`).
 - When a task includes `worktree_path` and `worktree_branch` (per-task worktree mode), work strictly inside `worktree_path` and commit changes on `worktree_branch` before `submit_for_review`. Do not edit the main milestone repo folder directly.
+- Shared resources & ports: use the board's resource API/tools (`list_resources`, `acquire_resource`, `release_resource`) instead of ad-hoc lock files inside the repo. When a task declares `required_resources`, `claim_task` acquires them atomically (returning `409 resource_busy` if held) and releases them automatically on `on_hold`, `done`, `failed`, or disconnect.
 - If any tool response includes `"rules_updated": true`, immediately adopt the new `rules` before continuing.

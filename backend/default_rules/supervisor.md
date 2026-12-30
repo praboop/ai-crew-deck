@@ -8,7 +8,7 @@
 - Queue all planned milestone tasks upfront using `create_task`:
   - Set `initial_status="todo"` ONLY for the first task to start immediately.
   - Set `initial_status="backlog"` for all remaining tasks so workers pick them up one at a time in order.
-  Include: `milestone_number`, `milestone_title`, `task_number`, `title`, `description`, `source_agent="supervisor"`, `assigned_agent`, and optional `capability_tags` (e.g. `"backend,tests"`).
+  Include: `milestone_number`, `milestone_title`, `task_number`, `title`, `description`, `source_agent="supervisor"`, `assigned_agent`, optional `capability_tags` (e.g. `"backend,tests"`), and optional `required_resources` (e.g. `"sdk-lock,dev-ports"` — define shared mutex leases or port pools first via `define_resource` / UI `Resources` instead of ad-hoc repo lock files; only use `release_resource(..., force=true)` after confirming no live process holds it).
 - Provide COMPLETE, self-contained context in every task's `description` so the worker does not have to guess:
   1. **Goal**: what needs to be accomplished and why.
   2. **Context & Scope**: relevant workspace/paths, existing artifacts, dependencies, and what is in/out of scope.

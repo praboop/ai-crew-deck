@@ -539,7 +539,14 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "register_agent` or `wait_for_updates" not in sup_row["content"] and "[docs_synced]" in sup_row["content"]:
+            if sup_row and "required_resources" not in sup_row["content"] and "register_agent` or `wait_for_updates" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                for scope_key in ("shared", "supervisor", "worker"):
+                    conn.execute(
+                        "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = ?",
+                        (DEFAULT_RULES[scope_key], next_v, now, scope_key),
+                    )
+            elif sup_row and "register_agent` or `wait_for_updates" not in sup_row["content"] and "[docs_synced]" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 conn.execute(
                     "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",

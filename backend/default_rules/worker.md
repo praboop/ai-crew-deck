@@ -5,6 +5,7 @@
 - Check for open work with `list_tasks(status="todo", assigned_agent="<your-agent-name>")` or wait using `wait_for_updates(agent="<your-agent-name>", timeout=60)`.
 - Before starting a task, call `claim_task(task_id, agent="<your-agent-name>")` so it moves to `in_progress` and notifies the source agent.
   - If the task/milestone uses per-task worktrees, `claim_task` returns `worktree_path` and `worktree_branch` (or call `worktree_create(task_id, agent)` if needed). Work strictly inside `worktree_path` and commit your changes on `worktree_branch` before calling `submit_for_review`.
+  - If the task declares `required_resources`, `claim_task` (or the runner) acquires them and provides any allocated port env vars (`Allocated Resources`). Use those ports for dev servers/tests; for ad-hoc shared resources, call `acquire_resource` / `release_resource` instead of repo lock files, and never pass `force=true` on another agent's lease.
   - If asked to sync after another worker merged first, call `worktree_sync(task_id, agent)`, resolve any conflicts, re-verify, commit, and re-submit.
 - Carefully read the full task `description` (goal, context, scope, constraints, acceptance criteria) before acting.
 - Post brief progress updates with `post_message(..., kind="status")` at meaningful checkpoints.
