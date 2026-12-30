@@ -98,9 +98,9 @@
 
 ### 14. DAG Task Dependencies (`blocked_by`)
 - **Files:** `backend/db.py`, `backend/main.py`, `backend/mcp_server.py`, `backend/default_rules/supervisor.md`, `frontend/src/App.jsx`
-- **Behavior:** `task_dependencies(task_id, blocked_by_task_id)` stores explicit upstream edges with DFS cycle detection (`_would_create_cycle_conn`) on `create_task` / `update_task`. Every hydrated task exposes `blocked_by`, `blocked_by_numbers`, `unmet_blockers`, `is_blocked`, and `is_ready`.
+- **Behavior:** `task_dependencies(task_id, blocked_by_task_id)` stores explicit upstream edges with DFS cycle detection (`_would_create_cycle_conn`) on `create_task` / `update_task`. Every hydrated task exposes `blocked_by`, `blocked_by_numbers`, `blocks`, `blocks_numbers`, `unmet_blockers`, `is_blocked`, and `is_ready`.
 - **Guards & Unblocking:** `claim_task` rejects tasks with unmet blockers (`409`). `approve_task` / `complete_task` runs `db.handle_task_unblocked` returning `newly_unblocked_tasks`. Optional setting `auto_activate_unblocked` (default `false` so supervisor runs relevance checks first) promotes newly unblocked `backlog` tasks directly to `todo` when enabled and not paused.
-- **UI:** Left rail shows `⛔ <blocker>` while blocked or green `Ready` once unblocked; `TaskDetailPane` shows dependency chips; `NewTaskModal` accepts `blocked_by` IDs; `RulesModal` exposes the `Auto-activate unblocked DAG tasks` toggle.
+- **UI:** Left rail shows distinct `⚠ fail` / `⏸ hold` / `⛔ <blocker>` while blocked or green `Ready` once unblocked; `TaskDetailPane` shows dependency + `blocks →` chips and stalled-upstream warning banner; `🕸 Graph` button opens offline inline SVG `DagModal`; `NewTaskModal` accepts `blocked_by` IDs; `RulesModal` exposes the `Auto-activate unblocked DAG tasks` toggle.
 
 ### 13. Generalized Resource Leases & Port Pools (`v0.5.0`)
 - **Files:** `backend/db.py`, `backend/main.py`, `backend/mcp_server.py`, `backend/agent_runner.py`, `frontend/src/App.jsx` (`ResourcesModal`)

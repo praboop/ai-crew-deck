@@ -865,10 +865,28 @@ def _attach_dependencies_conn(conn: sqlite3.Connection, tasks: list[dict[str, An
     by_task: dict[int, list[dict[str, Any]]] = {}
     for r in rows:
         by_task.setdefault(int(r["task_id"]), []).append(_row_to_dict(r))
+
+    down_rows = conn.execute(
+        f"""
+        SELECT d.blocked_by_task_id, d.task_id, t.task_number
+        FROM task_dependencies d
+        JOIN tasks t ON t.id = d.task_id
+        WHERE d.blocked_by_task_id IN ({placeholders})
+        ORDER BY d.task_id ASC
+        """,
+        tuple(ids),
+    ).fetchall()
+    down_by_task: dict[int, list[dict[str, Any]]] = {}
+    for r in down_rows:
+        down_by_task.setdefault(int(r["blocked_by_task_id"]), []).append(_row_to_dict(r))
+
     for t in tasks:
         deps = by_task.get(int(t["id"]), [])
+        downs = down_by_task.get(int(t["id"]), [])
         t["blocked_by"] = [int(d["blocked_by_task_id"]) for d in deps]
         t["blocked_by_numbers"] = [d["task_number"] for d in deps]
+        t["blocks"] = [int(d["task_id"]) for d in downs]
+        t["blocks_numbers"] = [d["task_number"] for d in downs]
         unmet = [
             {"id": int(d["blocked_by_task_id"]), "task_number": d["task_number"], "status": d["status"]}
             for d in deps

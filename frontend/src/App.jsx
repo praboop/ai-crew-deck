@@ -1049,7 +1049,18 @@ function TaskCard({
             </div>
           )}
 
-          {task.status === "backlog" && (
+          {task.status === "backlog" && (task.unmet_blockers || []).some((u) => u.status === "failed" || u.status === "on_hold") && (
+          <div className="reset-warn" style={{ marginBottom: 0 }}>
+            ⚠ Upstream blocker stalled:{" "}
+            {(task.unmet_blockers || [])
+              .filter((u) => u.status === "failed" || u.status === "on_hold")
+              .map((u) => `${u.task_number} (${u.status})`)
+              .join(", ")}
+            . Keep in backlog until resolved.
+          </div>
+        )}
+
+        {task.status === "backlog" && (
             <div className="activate-row">
               <span>Queued in backlog — workers ignore this until activated.</span>
               <button
@@ -2641,28 +2652,42 @@ function TaskDetailPane({
       </div>
 
       <div className="detail-scroll" ref={scrollRef}>
-        {(tags.length > 0 || (task.required_resources || []).length > 0 || (task.leases || []).length > 0 || (task.blocked_by_numbers || []).length > 0) && (
+        {(tags.length > 0 || (task.required_resources || []).length > 0 || (task.leases || []).length > 0 || (task.blocked_by_numbers || []).length > 0 || (task.blocks_numbers || []).length > 0) && (
           <div className="cap-chips" style={{ marginBottom: 0 }}>
             {tags.map((tag) => (
               <span key={tag} className="cap-chip">{tag}</span>
             ))}
             {(task.blocked_by_numbers || []).map((bNum, idx) => {
               const bid = (task.blocked_by || [])[idx];
-              const isUnmet = (task.unmet_blockers || []).some((u) => u.id === bid);
+              const unmet = (task.unmet_blockers || []).find((u) => u.id === bid);
+              const isFailed = unmet?.status === "failed";
+              const isHold = unmet?.status === "on_hold";
+              const label = !unmet ? `✓ ${bNum}` : isFailed ? `⚠ ${bNum} failed` : isHold ? `⏸ ${bNum} hold` : `⛔ ${bNum}`;
+              const color = !unmet ? "var(--done)" : isHold ? "var(--waiting)" : "#f87171";
               return (
                 <span
                   key={`dep-${bid || bNum}`}
                   className="cap-chip"
                   style={{
-                    borderColor: isUnmet ? "rgba(248, 113, 113, 0.5)" : "rgba(52, 211, 153, 0.45)",
-                    color: isUnmet ? "#f87171" : "var(--done)",
+                    borderColor: !unmet ? "rgba(52, 211, 153, 0.45)" : isHold ? "rgba(251, 191, 36, 0.55)" : "rgba(248, 113, 113, 0.55)",
+                    color,
                   }}
-                  title={isUnmet ? `Waiting on ${bNum} to finish done` : `Dependency ${bNum} complete`}
+                  title={unmet ? `Blocked by ${bNum} (${unmet.status})` : `Dependency ${bNum} complete`}
                 >
-                  {isUnmet ? `⛔ ${bNum}` : `✓ ${bNum}`}
+                  {label}
                 </span>
               );
             })}
+            {(task.blocks_numbers || []).map((dNum, idx) => (
+              <span
+                key={`blk-${(task.blocks || [])[idx] || dNum}`}
+                className="cap-chip"
+                style={{ borderColor: "rgba(96, 165, 250, 0.45)", color: "#93c5fd" }}
+                title={`Blocks downstream task ${dNum}`}
+              >
+                blocks → {dNum}
+              </span>
+            ))}
             {(task.required_resources || []).map((rn) => (
               <span key={`req-${rn}`} className="cap-chip" style={{ borderColor: "rgba(251, 191, 36, 0.45)", color: "var(--waiting)" }} title={`Requires resource '${rn}'`}>
                 🔒 {rn}
@@ -2676,6 +2701,17 @@ function TaskDetailPane({
                 </span>
               );
             })}
+          </div>
+        )}
+
+        {task.status === "backlog" && (task.unmet_blockers || []).some((u) => u.status === "failed" || u.status === "on_hold") && (
+          <div className="reset-warn" style={{ marginBottom: 0 }}>
+            ⚠ Upstream blocker stalled:{" "}
+            {(task.unmet_blockers || [])
+              .filter((u) => u.status === "failed" || u.status === "on_hold")
+              .map((u) => `${u.task_number} (${u.status})`)
+              .join(", ")}
+            . Keep in backlog until resolved.
           </div>
         )}
 
@@ -3716,6 +3752,185 @@ function ResourcesModal({ resources, onClose, onUpdated }) {
   );
 }
 
+function DagModal({ milestone, tasks, onClose, onSelectTask }) {
+  const layout = useMemo(() => {
+    const byId = new Map(tasks.map((t) => [t.id, t]));
+    const depthCache = new Map();
+    const visiting = new Set();
+
+    const getDepth = (id) => {
+      if (depthCache.has(id)) return depthCache.get(id);
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      const t = byId.get(id);
+      const ups = (t?.blocked_by || []).filter((bid) => byId.has(bid));
+      const d = ups.length ? Math.max(...ups.map((bid) => getDepth(bid) + 1)) : 0;
+      visiting.delete(id);
+      depthCache.set(id, d);
+      return d;
+    };
+
+    const cols = new Map();
+    for (const t of tasks) {
+      const d = getDepth(t.id);
+      if (!cols.has(d)) cols.set(d, []);
+      cols.get(d).push(t);
+    }
+
+    const colKeys = [...cols.keys()].sort((a, b) => a - b);
+    const nodeW = 168;
+    const nodeH = 54;
+    const colGap = 58;
+    const rowGap = 20;
+    const padX = 28;
+    const padY = 26;
+
+    const pos = new Map();
+    let maxRows = 1;
+    for (const ck of colKeys) {
+      const list = cols.get(ck);
+      list.sort((a, b) => a.task_number.localeCompare(b.task_number, undefined, { numeric: true }));
+      maxRows = Math.max(maxRows, list.length);
+      list.forEach((t, rowIdx) => {
+        pos.set(t.id, {
+          x: padX + ck * (nodeW + colGap),
+          y: padY + rowIdx * (nodeH + rowGap),
+        });
+      });
+    }
+
+    const edges = [];
+    for (const t of tasks) {
+      const dst = pos.get(t.id);
+      if (!dst) continue;
+      for (const bid of t.blocked_by || []) {
+        const src = pos.get(bid);
+        const blocker = byId.get(bid);
+        if (!src || !blocker) continue;
+        edges.push({ key: `${bid}->${t.id}`, src, dst, blockerStatus: blocker.status });
+      }
+    }
+
+    const width = Math.max(520, padX * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * colGap);
+    const height = Math.max(200, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
+    return { pos, edges, nodeW, nodeH, width, height };
+  }, [tasks]);
+
+  const statusColor = (status, isReady) => {
+    if (status === "done") return "#34d399";
+    if (status === "failed") return "#f87171";
+    if (status === "on_hold" || status === "needs_info") return "#fbbf24";
+    if (status === "in_progress" || status === "in_review" || status === "changes_requested") return "#60a5fa";
+    if (isReady) return "#34d399";
+    return "#475569";
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal seq-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "92vw", width: 960 }}>
+        <div className="modal-header">
+          <h2>Dependency Graph {milestone ? `· M${milestone.number}: ${milestone.title}` : ""}</h2>
+          <span className="milestone-badge">{tasks.length} task(s) · {layout.edges.length} edge(s)</span>
+        </div>
+        <p className="rules-subtitle">
+          Upstream → downstream DAG edges. Click any task node to jump straight to it in the cockpit.
+        </p>
+        <div className="seq-scroll" style={{ minHeight: 220 }}>
+          {tasks.length === 0 ? (
+            <p className="rules-subtitle" style={{ padding: 20 }}>No tasks in this view.</p>
+          ) : (
+            <svg width={layout.width} height={layout.height} style={{ display: "block" }}>
+              <defs>
+                <marker id="dag-arrow-done" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+                </marker>
+                <marker id="dag-arrow-wait" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+                </marker>
+                <marker id="dag-arrow-fail" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+                </marker>
+                <marker id="dag-arrow-hold" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+                </marker>
+              </defs>
+
+              {layout.edges.map((e) => {
+                const x1 = e.src.x + layout.nodeW;
+                const y1 = e.src.y + layout.nodeH / 2;
+                const x2 = e.dst.x;
+                const y2 = e.dst.y + layout.nodeH / 2;
+                const midX = (x1 + x2) / 2;
+                const stroke =
+                  e.blockerStatus === "done" ? "#34d399" :
+                  e.blockerStatus === "failed" ? "#f87171" :
+                  e.blockerStatus === "on_hold" ? "#fbbf24" : "#64748b";
+                const marker =
+                  e.blockerStatus === "done" ? "url(#dag-arrow-done)" :
+                  e.blockerStatus === "failed" ? "url(#dag-arrow-fail)" :
+                  e.blockerStatus === "on_hold" ? "url(#dag-arrow-hold)" : "url(#dag-arrow-wait)";
+                return (
+                  <path
+                    key={e.key}
+                    d={`M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2 - 2} ${y2}`}
+                    fill="none"
+                    stroke={stroke}
+                    strokeWidth="2"
+                    strokeDasharray={e.blockerStatus === "failed" || e.blockerStatus === "on_hold" ? "5 3" : undefined}
+                    markerEnd={marker}
+                  />
+                );
+              })}
+
+              {tasks.map((t) => {
+                const p = layout.pos.get(t.id);
+                if (!p) return null;
+                const c = statusColor(t.status, t.is_ready);
+                const shortTitle = (t.title || "").length > 22 ? `${t.title.slice(0, 21)}…` : t.title;
+                return (
+                  <g
+                    key={t.id}
+                    style={{ cursor: "pointer" }}
+                    onClick={() => {
+                      onSelectTask(t.id);
+                      onClose();
+                    }}
+                  >
+                    <rect
+                      x={p.x}
+                      y={p.y}
+                      width={layout.nodeW}
+                      height={layout.nodeH}
+                      rx="8"
+                      fill="#131926"
+                      stroke={c}
+                      strokeWidth={t.is_ready || ACTIVE_STATUSES.has(t.status) ? "2" : "1.2"}
+                    />
+                    <text x={p.x + 10} y={p.y + 19} fill={c} fontSize="11.5" fontWeight="700" fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+                      {t.task_number}
+                      {t.is_ready ? " · READY" : ""}
+                    </text>
+                    <text x={p.x + layout.nodeW - 10} y={p.y + 19} textAnchor="end" fill="#94a3b8" fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+                      {t.status}
+                    </text>
+                    <text x={p.x + 10} y={p.y + 39} fill="#e2e8f0" fontSize="11">
+                      {shortTitle}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          )}
+        </div>
+        <div className="seq-legend">
+          <span>Green = done / ready · Blue = active · Amber dashed = on_hold · Red dashed = failed</span>
+          <button type="button" className="btn btn-primary" onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const initialPrefs = useMemo(() => loadUiPrefs(), []);
   const [board, setBoard] = useState({ milestones: [], counts: { ...EMPTY_COUNTS } });
@@ -3742,6 +3957,7 @@ export default function App() {
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [showMetricsModal, setShowMetricsModal] = useState(false);
   const [showResourcesModal, setShowResourcesModal] = useState(false);
+  const [showDagModal, setShowDagModal] = useState(false);
   const [showMaintModal, setShowMaintModal] = useState(false);
   const [showInbox, setShowInbox] = useState(false);
   const [inboxInitTab, setInboxInitTab] = useState("attention");
@@ -4286,15 +4502,24 @@ export default function App() {
             {t.task_number}
           </span>
           <span className="rail-card-title" title={t.title}>{t.title}</span>
-          {t.is_blocked ? (
-            <span
-              className="status-pill"
-              style={{ fontSize: 9.5, padding: "1px 5px", color: "#f87171", borderColor: "rgba(248,113,113,0.45)" }}
-              title={`Blocked by: ${(t.unmet_blockers || []).map((u) => u.task_number).join(", ")}`}
-            >
-              ⛔ {(t.unmet_blockers || [])[0]?.task_number || "blocked"}
-            </span>
-          ) : t.status === "backlog" && (t.blocked_by || []).length > 0 ? (
+          {t.is_blocked ? (() => {
+            const unmet = t.unmet_blockers || [];
+            const failB = unmet.find((u) => u.status === "failed");
+            const holdB = unmet.find((u) => u.status === "on_hold");
+            const top = failB || holdB || unmet[0];
+            const label = failB ? `⚠ ${failB.task_number} fail` : holdB ? `⏸ ${holdB.task_number} hold` : `⛔ ${top?.task_number || "blocked"}`;
+            const color = holdB && !failB ? "var(--waiting)" : "#f87171";
+            const borderColor = holdB && !failB ? "rgba(251,191,36,0.55)" : "rgba(248,113,113,0.45)";
+            return (
+              <span
+                className="status-pill"
+                style={{ fontSize: 9.5, padding: "1px 5px", color, borderColor }}
+                title={`Blocked by: ${unmet.map((u) => `${u.task_number} (${u.status})`).join(", ")}`}
+              >
+                {label}
+              </span>
+            );
+          })() : t.status === "backlog" && (t.blocked_by || []).length > 0 ? (
             <span
               className="status-pill done"
               style={{ fontSize: 9.5, padding: "1px 5px" }}
@@ -4464,6 +4689,16 @@ export default function App() {
                   </option>
                 ))}
               </select>
+              {scopedTasks.length > 0 && (
+                <button
+                  type="button"
+                  className="wt-btn"
+                  onClick={() => setShowDagModal(true)}
+                  title="Open milestone DAG dependency graph"
+                >
+                  🕸 Graph
+                </button>
+              )}
               {selectedMsObj && (
                 <button
                   type="button"
@@ -4757,6 +4992,18 @@ export default function App() {
           resources={resources}
           onClose={() => setShowResourcesModal(false)}
           onUpdated={setResources}
+        />
+      )}
+
+      {showDagModal && (
+        <DagModal
+          milestone={selectedMilestone !== "all" ? selectedMsObj : null}
+          tasks={scopedTasks}
+          onClose={() => setShowDagModal(false)}
+          onSelectTask={(id) => {
+            setViewMode("single");
+            setSelectedTaskId(id);
+          }}
         />
       )}
 
