@@ -38,9 +38,18 @@ Tracked enhancements for future releases. Completed features are documented in [
     - Because all state, backlog, diffs, and history live in SQLite and git, every rotated session picks up cleanly via `register_agent` + `get_board()`.
   - Deterministic Python handles watching, counting `N`, cooldowns, and restarts with **zero idle tokens**.
 
-## Under Evaluation (Future / Optional)
+### 4. Per-Agent Live Console (`>_`) (`v0.6.x` — High Value)
+- **Status:** Planned
+- **Problem:** Existing `Live Output` (`POST /api/tasks/{id}/activity`, 200-line ring buffer) only captures output tied to a single task. Background runner events (startup, reconnects, quota `ping → pong` probes, pause/resume) and future headless `--role supervisor` sessions have no console view in the browser deck.
+- **Proposed Design:**
+  - Add `POST/GET /api/agents/{name}/console` backed by an in-memory ring buffer in `EventHub` (zero DB bloat, SSE live updates).
+  - UI `>_` button on the Agent Strip / `AgentProfileModal` opening a read-only **Live Console** drawer with a `Follow tail` toggle (not a full interactive PTY/xterm).
+  - Safeguards for long/noisy output: ring buffer cap (`300–500` lines, optional rotated temp file download), per-line truncation (`~2,000` chars with `… [truncated]`), ANSI escape / `\r` progress-bar cleanup, and batched SSE flushes (`~300–500ms`).
+  - Pairs naturally with #3 (`--role supervisor`): works automatically for any agent launched through `agent_runner.py`.
 
-### 4. Event-Driven Triage / "Scrum Master" Agent
-- **Status:** Under evaluation
-- **Rationale:** Routine monitoring (counting completed tasks, rotating supervisor sessions, checking heartbeats/SSE disconnects, expiring leases) belongs in deterministic backend/runner code (#1–#3 above), **not** an always-on LLM loop.
+## Deferred / Parked
+
+### 5. Event-Driven Triage / "Scrum Master" Agent
+- **Status:** Deferred (parked for now)
+- **Rationale:** Routine monitoring (counting completed tasks, rotating supervisor sessions, checking heartbeats/SSE disconnects, expiring leases) belongs in deterministic backend/runner code (#1–#4 above), **not** an always-on LLM loop.
 - **Where an LLM triage role *might* help later:** Only as an **exception-triggered** helper (not polling!) for ambiguous escalations—summarizing stalled milestones for the human, suggesting task splits, or flagging scope conflicts in incoming human direct messages.
