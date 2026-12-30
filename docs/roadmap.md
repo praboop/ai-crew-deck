@@ -51,9 +51,18 @@ Tracked enhancements for future releases. Completed features are documented in [
 - **Status:** Completed — see [AGENTS.md §15](../AGENTS.md#15-managed-crew-launcher-runner_configs).
 - Saved per-agent runner launch configs with 1-click `Start Crew` / `Stop Crew`, per-agent `▶` / `■` controls, optional `auto_start`, and integrated `>_` live console capture.
 
+### 6. Token & Cost Telemetry per Task (`Planned` — For Discussion)
+- **Status:** Proposed (not yet scheduled).
+- **Problem:** `get_metrics()` tracks `tasks_done`, `first_pass_rate`, `avg_review_rounds`, and `avg_duration_min`, but lacks token, credit, or estimated cost telemetry—making it hard to measure true ROI across `fast` vs `high` worker tiers or see hidden supervisor review overhead.
+- **Proposed Design (vendor-agnostic):**
+  - Append-only `task_usage_runs` table (`task_id` nullable for board-level supervisor turns, `agent_name`, `role`, `model`, `trigger`, `input_tokens`, `cached_tokens`, `output_tokens`, `reasoning_tokens`, `credits`, `cost_usd`, `source`, `duration_sec`, `created_at`).
+  - Zero-token collection via optional generic runner stdout extraction (plus optional per-runner regex in `runner_configs`), `POST /api/tasks/{id}/usage` / optional `report_usage` MCP tool, and optional operator-configured per-agent rates (`$/1M in`, `$/1M out`, `$/1M cached`; no hardcoded vendor pricing tables).
+  - Attribute **both** worker execution and supervisor review turns to each task so total ROI reflects review-loop overhead.
+  - Extend `get_metrics()` and the Metrics modal with `avg_tokens_per_task`, `avg_credits_per_task`, `avg_cost_usd`, and explicit **`usage_coverage`** (`n/total` tasks reported) so partial data never misleads routing decisions. Keep `first_pass_rate` as the primary quality gate.
+
 ## Deferred / Parked
 
-### 6. Event-Driven Triage / "Scrum Master" Agent
+### 7. Event-Driven Triage / "Scrum Master" Agent
 - **Status:** Deferred (parked for now)
 - **Rationale:** Routine monitoring (counting completed tasks, rotating supervisor sessions, checking heartbeats/SSE disconnects, expiring leases) belongs in deterministic backend/runner code (#1–#4 above), **not** an always-on LLM loop.
 - **Where an LLM triage role *might* help later:** Only as an **exception-triggered** helper (not polling!) for ambiguous escalations—summarizing stalled milestones for the human, suggesting task splits, or flagging scope conflicts in incoming human direct messages.
