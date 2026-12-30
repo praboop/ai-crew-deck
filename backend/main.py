@@ -298,6 +298,7 @@ class DirectMessageCreateRequest(BaseModel):
     from_agent: str = "human"
     to_agent: str = Field(..., min_length=1)
     body: str = Field(..., min_length=1)
+    reply_to_id: int | None = Field(None, ge=1)
 
 
 class DirectMessageReadRequest(BaseModel):
@@ -401,7 +402,14 @@ def list_direct_messages(
 @app.post("/api/messages/direct", status_code=201)
 def create_direct_message(payload: DirectMessageCreateRequest):
     try:
-        msg = db.add_direct_message(payload.from_agent, payload.to_agent, payload.body)
+        msg = db.add_direct_message(
+            payload.from_agent,
+            payload.to_agent,
+            payload.body,
+            reply_to_id=payload.reply_to_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     hub.broadcast("direct_message_created", {"message": msg})

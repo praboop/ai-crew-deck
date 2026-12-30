@@ -589,7 +589,9 @@ def build_prompt(
     dm_block = ""
     if direct_messages:
         dm_lines = [
-            f"- [DM #{m.get('id', '?')}] {m.get('from_agent', 'human')} -> {m.get('to_agent', agent)}: {m.get('body', '')}"
+            f"- [DM #{m.get('id', '?')}"
+            + (f" reply_to=#{m['reply_to_id']}" if m.get("reply_to_id") else "")
+            + f"] {m.get('from_agent', 'human')} -> {m.get('to_agent', agent)}: {m.get('body', '')}"
             for m in direct_messages
         ]
         dm_block = "## Direct Messages from Human (Read First)\n" + "\n".join(dm_lines) + "\n\n"

@@ -2752,23 +2752,39 @@ function InboxDrawer({
   onJumpTask,
   onOpenProposals,
   onSendDirect,
+  onReplyTask,
   onMarkDirectRead,
 }) {
-  const [tab, setTab] = useState(initialTab || "attention");
-  const defaultTo = initialRecipient || agents.find((a) => a.role === "supervisor")?.name || agents[0]?.name || "supervisor";
+  const [filter, setFilter] = useState(
+    initialTab === "attention" ? "action" : initialTab === "direct" ? "direct" : "all"
+  );
+  const defaultTo =
+    initialRecipient ||
+    agents.find((a) => a.role === "supervisor")?.name ||
+    agents[0]?.name ||
+    "supervisor";
   const [toAgent, setToAgent] = useState(defaultTo);
   const [body, setBody] = useState("");
+  const [replyTo, setReplyTo] = useState(null);
+  const [activeTaskReplyKey, setActiveTaskReplyKey] = useState(null);
+  const [taskReplyText, setTaskReplyText] = useState("");
   const [sending, setSending] = useState(false);
+  const [sendingTask, setSendingTask] = useState(false);
+  const [highlightDmId, setHighlightDmId] = useState(null);
+  const dmRefs = useRef({});
+  const composeRef = useRef(null);
 
   useEffect(() => {
     if (initialRecipient) {
       setToAgent(initialRecipient);
-      setTab("direct");
+      setFilter("all");
+      composeRef.current?.focus();
     }
   }, [initialRecipient]);
 
+  // Mark incoming human-addressed direct messages as read when visible in All or Direct.
   useEffect(() => {
-    if (tab === "direct") {
+    if (filter === "all" || filter === "direct") {
       const unreadIds = directMessages
         .filter((m) => m.to_agent === "human" && !m.read_at)
         .map((m) => m.id);
@@ -2776,7 +2792,13 @@ function InboxDrawer({
         onMarkDirectRead(unreadIds);
       }
     }
-  }, [tab, directMessages, onMarkDirectRead]);
+  }, [filter, directMessages, onMarkDirectRead]);
+
+  const dmById = useMemo(() => {
+    const map = {};
+    for (const m of directMessages) map[m.id] = m;
+    return map;
+  }, [directMessages]);
 
   const recipients = useMemo(() => {
     const names = new Set(["supervisor"]);
@@ -2786,133 +2808,279 @@ function InboxDrawer({
   }, [agents, toAgent]);
 
   const targetAgentObj = agents.find((a) => a.name === toAgent);
+  const nonDirectAttention = useMemo(
+    () => attentionItems.filter((item) => item.type !== "direct"),
+    [attentionItems]
+  );
 
-  async function handleSend(e) {
+  // Build unified stream ordered chronologically (direct + non-direct attention).
+  const unifiedItems = useMemo(() => {
+    const items = [];
+    if (filter === "all" || filter === "action") {
+      for (const a of nonDirectAttention) {
+        items.push({
+          streamKey: a.key,
+          streamType: "action",
+          ts: Date.parse(a.createdAt || "") || 0,
+          item: a,
+        });
+      }
+    }
+    if (filter === "all" || filter === "direct") {
+      for (const dm of directMessages) {
+        items.push({
+          streamKey: `dm-${dm.id}`,
+          streamType: "dm",
+          ts: Date.parse(dm.created_at || "") || 0,
+          dm,
+        });
+      }
+    }
+    return items.sort((a, b) => a.ts - b.ts);
+  }, [filter, nonDirectAttention, directMessages]);
+
+  function scrollToDm(dmId) {
+    const el = dmRefs.current[dmId];
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightDmId(dmId);
+    setTimeout(() => setHighlightDmId((cur) => (cur === dmId ? null : cur)), 2200);
+  }
+
+  function startReplyDm(dm) {
+    setReplyTo(dm);
+    const replyTarget = dm.from_agent !== "human" ? dm.from_agent : dm.to_agent;
+    if (replyTarget && replyTarget !== "human") {
+      setToAgent(replyTarget);
+    }
+    composeRef.current?.focus();
+  }
+
+  async function handleSendDirect(e) {
     e.preventDefault();
     const trimmed = body.trim();
     const recipient = toAgent.trim();
     if (!trimmed || !recipient || sending) return;
     setSending(true);
     try {
-      await onSendDirect({ from_agent: "human", to_agent: recipient, body: trimmed });
+      const payload = { from_agent: "human", to_agent: recipient, body: trimmed };
+      if (replyTo?.id) payload.reply_to_id = replyTo.id;
+      await onSendDirect(payload);
       setBody("");
+      setReplyTo(null);
     } finally {
       setSending(false);
     }
   }
 
+  async function handleSendTaskReply(e, item) {
+    e.preventDefault();
+    const trimmed = taskReplyText.trim();
+    if (!trimmed || sendingTask || !item.taskId) return;
+    setSendingTask(true);
+    try {
+      await onReplyTask(item.taskId, {
+        from_agent: "human",
+        to_agent: item.fromAgent || "supervisor",
+        kind: "answer",
+        body: trimmed,
+      });
+      setTaskReplyText("");
+      setActiveTaskReplyKey(null);
+    } finally {
+      setSendingTask(false);
+    }
+  }
+
+  const clip = (text, n = 72) => {
+    const s = String(text || "").replace(/\s+/g, " ").trim();
+    return s.length > n ? `${s.slice(0, n)}…` : s;
+  };
+
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-header">
-          <h2>Attention &amp; Direct Messages</h2>
+          <h2>Messages</h2>
           <button type="button" className="btn" onClick={onClose}>Close</button>
         </div>
 
         <div className="drawer-tabs">
-          <button type="button" className={`rules-tab ${tab === "attention" ? "active" : ""}`} onClick={() => setTab("attention")}>
-            Attention {attentionItems.length > 0 ? `(${attentionItems.length})` : ""}
+          <button type="button" className={`rules-tab ${filter === "all" ? "active" : ""}`} onClick={() => setFilter("all")}>
+            All
           </button>
-          <button type="button" className={`rules-tab ${tab === "direct" ? "active" : ""}`} onClick={() => setTab("direct")}>
-            Direct Messages
+          <button type="button" className={`rules-tab ${filter === "action" ? "active" : ""}`} onClick={() => setFilter("action")}>
+            Needs Action {nonDirectAttention.length > 0 ? `(${nonDirectAttention.length})` : ""}
+          </button>
+          <button type="button" className={`rules-tab ${filter === "direct" ? "active" : ""}`} onClick={() => setFilter("direct")}>
+            Direct {directMessages.length > 0 ? `(${directMessages.length})` : ""}
           </button>
         </div>
 
-        {tab === "attention" ? (
-          <div className="drawer-body">
-            {attentionItems.length === 0 ? (
-              <p className="rules-subtitle" style={{ margin: "12px 0" }}>
-                All clear — nothing currently requires human intervention.
-              </p>
-            ) : (
-              attentionItems.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className={`attn-item ${item.cls || ""}`}
-                  onClick={() => {
-                    if (item.type === "direct") {
-                      setTab("direct");
-                      return;
-                    }
-                    onClose();
-                    if (item.type === "proposal") {
-                      onOpenProposals();
-                    } else {
-                      onJumpTask(item.taskId, item.messageId);
-                    }
-                  }}
-                >
-                  <div className="attn-item-head">
-                    <strong>{item.title}</strong>
-                    <span className="msg-time">{item.timeLabel}</span>
-                  </div>
-                  <div className="attn-item-body">{item.body}</div>
-                </button>
-              ))
-            )}
-          </div>
-        ) : (
-          <>
-            <div className="drawer-body">
-              {directMessages.length === 0 ? (
-                <p className="rules-subtitle" style={{ margin: "12px 0" }}>
-                  No direct messages yet. Send a scope change or note straight to <code>supervisor</code> without cluttering a task thread.
-                </p>
-              ) : (
-                directMessages.map((m) => (
-                  <div key={m.id} className={`msg ${m.from_agent === "human" ? "kind-answer" : "kind-question"}`}>
+        <div className="drawer-body">
+          {unifiedItems.length === 0 ? (
+            <p className="rules-subtitle" style={{ margin: "12px 0" }}>
+              All clear — no messages or escalations here yet. Send a direct note below to any agent (online or offline).
+            </p>
+          ) : (
+            unifiedItems.map((entry) => {
+              if (entry.streamType === "dm") {
+                const m = entry.dm;
+                const isUnread = !m.read_at;
+                const parent = m.reply_to_id ? dmById[m.reply_to_id] : null;
+                const isOutgoing = m.from_agent === "human";
+                return (
+                  <div
+                    key={entry.streamKey}
+                    ref={(el) => {
+                      if (el) dmRefs.current[m.id] = el;
+                    }}
+                    className={`unified-msg ${isOutgoing ? "outgoing" : "incoming"} ${isUnread ? "is-unread" : "is-read"} ${highlightDmId === m.id ? "msg-highlighted" : ""}`}
+                  >
+                    {parent && (
+                      <button
+                        type="button"
+                        className="quote-reply-bar"
+                        onClick={() => scrollToDm(parent.id)}
+                        title="Jump to parent message"
+                      >
+                        ↳ <strong>{parent.from_agent}</strong>: {clip(parent.body)}
+                      </button>
+                    )}
                     <div className="msg-meta">
                       <span className="msg-route">
                         <span>{m.from_agent}</span>
                         <span className="msg-arrow">→</span>
                         <span>{m.to_agent}</span>
                       </span>
-                      <span className="msg-time">
-                        {formatTime(m.created_at)}
-                        {m.read_at ? " · read" : ""}
+                      <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span>{formatTime(m.created_at)}</span>
+                        {isUnread ? (
+                          <span className="dm-state-unread" title={isOutgoing ? "Queued until the agent checks in" : "Unread"}>
+                            {isOutgoing ? "⏳ queued" : "●"}
+                          </span>
+                        ) : (
+                          <span className="dm-state-read" title={`Delivered / read at ${formatTime(m.read_at)}`}>
+                            ✓✓
+                          </span>
+                        )}
                       </span>
                     </div>
-                    <p className="msg-text">{m.body}</p>
+                    <p className={`msg-text ${isUnread ? "msg-text-unread" : ""}`}>{m.body}</p>
+                    <div className="unified-msg-actions">
+                      <button type="button" className="tiny-link-btn" onClick={() => startReplyDm(m)}>
+                        ↩ Reply
+                      </button>
+                    </div>
                   </div>
-                ))
-              )}
-            </div>
-            <form className="dm-compose" onSubmit={handleSend}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <label style={{ fontSize: 12, color: "var(--text-muted)" }}>To</label>
-                <input
-                  list="dm-recipients"
-                  value={toAgent}
-                  onChange={(e) => setToAgent(e.target.value)}
-                  placeholder="agent name (e.g. supervisor)"
-                  className="rail-select"
-                  style={{ flex: 1 }}
-                />
-                <datalist id="dm-recipients">
-                  {recipients.map((name) => (
-                    <option key={name} value={name} />
-                  ))}
-                </datalist>
-              </div>
-              <span className="settings-hint">
-                {targetAgentObj?.role === "worker"
-                  ? "Queued safely even if offline — conversational MCP agents get it on register/wait; CLI runners include it in their next task prompt."
-                  : "Queued safely even if offline — delivered immediately on register_agent or the next wait_for_updates."}
+                );
+              }
+
+              const item = entry.item;
+              const isTaskMsg = item.type === "task_msg" && item.taskId;
+              const isReplyingHere = activeTaskReplyKey === item.key;
+              return (
+                <div key={entry.streamKey} className={`unified-msg escalation is-unread ${item.cls || ""}`}>
+                  <div className="msg-meta">
+                    <span className="msg-route">
+                      {item.taskNumber && <span className="task-badge-inline">{item.taskNumber}</span>}
+                      <strong>{item.title}</strong>
+                    </span>
+                    <span className="msg-time">{item.timeLabel}</span>
+                  </div>
+                  <p className="msg-text msg-text-unread">{item.body}</p>
+                  <div className="unified-msg-actions">
+                    {isTaskMsg && (
+                      <button
+                        type="button"
+                        className="tiny-link-btn"
+                        onClick={() => {
+                          setActiveTaskReplyKey(isReplyingHere ? null : item.key);
+                          setTaskReplyText("");
+                        }}
+                      >
+                        {isReplyingHere ? "Cancel" : "↩ Reply on task"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="tiny-link-btn"
+                      onClick={() => {
+                        onClose();
+                        if (item.type === "proposal") {
+                          onOpenProposals();
+                        } else {
+                          onJumpTask(item.taskId, item.messageId);
+                        }
+                      }}
+                    >
+                      {item.type === "proposal" ? "Review rule →" : "Open task →"}
+                    </button>
+                  </div>
+                  {isTaskMsg && isReplyingHere && (
+                    <form className="inline-task-reply" onSubmit={(e) => handleSendTaskReply(e, item)}>
+                      <input
+                        type="text"
+                        autoFocus
+                        value={taskReplyText}
+                        onChange={(e) => setTaskReplyText(e.target.value)}
+                        placeholder={`Reply on ${item.taskNumber || "task"} to ${item.fromAgent || "supervisor"}...`}
+                      />
+                      <button type="submit" className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 11.5 }} disabled={sendingTask || !taskReplyText.trim()}>
+                        {sendingTask ? "..." : "Send"}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <form className="dm-compose" onSubmit={handleSendDirect}>
+          {replyTo && (
+            <div className="reply-preview-chip">
+              <span>
+                ↳ Replying to <strong>{replyTo.from_agent}</strong>: {clip(replyTo.body, 56)}
               </span>
-              <textarea
-                value={body}
-                onChange={(e) => setBody(e.target.value)}
-                placeholder={`Write a direct note to ${toAgent} (e.g. milestone scope change)...`}
-              />
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button type="submit" className="btn btn-primary" disabled={sending || !body.trim() || !toAgent.trim()}>
-                  {sending ? "Sending..." : "Send Direct Message"}
-                </button>
-              </div>
-            </form>
-          </>
-        )}
+              <button type="button" className="tiny-link-btn" onClick={() => setReplyTo(null)} aria-label="Cancel reply">
+                ×
+              </button>
+            </div>
+          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <label style={{ fontSize: 12, color: "var(--text-muted)" }}>To</label>
+            <input
+              list="dm-recipients"
+              value={toAgent}
+              onChange={(e) => setToAgent(e.target.value)}
+              placeholder="agent name (e.g. supervisor)"
+              className="rail-select"
+              style={{ flex: 1 }}
+            />
+            <datalist id="dm-recipients">
+              {recipients.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+          </div>
+          <span className="settings-hint">
+            {targetAgentObj?.role === "worker"
+              ? "Queued safely even if offline — conversational MCP agents get it on register/wait; CLI runners include it in their next task prompt."
+              : "Queued safely even if offline — delivered once on register_agent or the next wait_for_updates."}
+          </span>
+          <textarea
+            ref={composeRef}
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder={`Write a direct note to ${toAgent || "agent"}...`}
+          />
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <button type="submit" className="btn btn-primary" disabled={sending || !body.trim() || !toAgent.trim()}>
+              {sending ? "Sending..." : replyTo ? "Send Reply" : "Send Direct Message"}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );
@@ -3580,9 +3748,12 @@ export default function App() {
             key: `msg-${humanMsg.id}`,
             type: "task_msg",
             taskId: t.id,
+            taskNumber: t.task_number,
+            fromAgent: humanMsg.from_agent,
             messageId: humanMsg.id,
-            title: `${t.task_number} · from ${humanMsg.from_agent}`,
+            title: `from ${humanMsg.from_agent}`,
             body: humanMsg.body,
+            createdAt: humanMsg.created_at,
             timeLabel: formatTime(humanMsg.created_at),
           });
         }
@@ -3594,9 +3765,12 @@ export default function App() {
             type: "task_msg",
             cls: "kind-quota",
             taskId: t.id,
+            taskNumber: t.task_number,
+            fromAgent: ag.name,
             messageId: msgs[msgs.length - 1]?.id || null,
-            title: `${t.task_number} · ${ag.name} exhausted`,
+            title: `${ag.name} exhausted`,
             body: t.checkpoint?.summary || "Worker quota exhausted — resume or reassign.",
+            createdAt: t.updated_at,
             timeLabel: formatTime(t.updated_at),
           });
         }
@@ -3609,6 +3783,7 @@ export default function App() {
           type: "direct",
           title: `Direct · from ${dm.from_agent}`,
           body: dm.body,
+          createdAt: dm.created_at,
           timeLabel: formatTime(dm.created_at),
         });
       }
@@ -3621,6 +3796,7 @@ export default function App() {
           cls: "kind-proposal",
           title: `Rule proposal · ${p.scope} [${p.category}]`,
           body: p.proposed_rule,
+          createdAt: p.created_at,
           timeLabel: formatTime(p.created_at),
         });
       }
@@ -3818,7 +3994,7 @@ export default function App() {
             className={`icon-btn ${attentionItems.length > 0 ? "has-alert" : ""}`}
             onClick={() => {
               setInboxRecipient("");
-              setInboxInitTab(attentionItems.length > 0 ? "attention" : "direct");
+              setInboxInitTab("all");
               setShowInbox(true);
             }}
             title="Attention alerts & direct messages to agents"
@@ -4157,6 +4333,7 @@ export default function App() {
           onJumpTask={handleJumpTask}
           onOpenProposals={() => setShowRulesModal(true)}
           onSendDirect={handleSendDirect}
+          onReplyTask={handleSendMessage}
           onMarkDirectRead={handleMarkDirectRead}
         />
       )}

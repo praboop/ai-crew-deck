@@ -354,6 +354,10 @@ def _ensure_extra_columns(conn: sqlite3.Connection) -> None:
     if "paused_note" not in agent_cols:
         conn.execute("ALTER TABLE agents ADD COLUMN paused_note TEXT NOT NULL DEFAULT '';")
 
+    dm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(direct_messages)").fetchall()}
+    if dm_cols and "reply_to_id" not in dm_cols:
+        conn.execute("ALTER TABLE direct_messages ADD COLUMN reply_to_id INTEGER REFERENCES direct_messages(id) ON DELETE SET NULL;")
+
 
 def init_db() -> None:
     now = utc_now()
@@ -453,6 +457,7 @@ def init_db() -> None:
                 from_agent TEXT NOT NULL,
                 to_agent TEXT NOT NULL,
                 body TEXT NOT NULL,
+                reply_to_id INTEGER REFERENCES direct_messages(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 read_at TEXT
             );
@@ -2771,7 +2776,12 @@ def get_board() -> dict[str, Any]:
         }
 
 
-def add_direct_message(from_agent: str, to_agent: str, body: str) -> dict[str, Any]:
+def add_direct_message(
+    from_agent: str,
+    to_agent: str,
+    body: str,
+    reply_to_id: int | None = None,
+) -> dict[str, Any]:
     clean_from = from_agent.strip()
     clean_to = to_agent.strip()
     clean_body = body.strip()
@@ -2779,12 +2789,18 @@ def add_direct_message(from_agent: str, to_agent: str, body: str) -> dict[str, A
         raise ValueError("from_agent, to_agent, and body are required.")
     now = utc_now()
     with get_conn() as conn:
+        if reply_to_id is not None:
+            parent = conn.execute(
+                "SELECT id FROM direct_messages WHERE id = ?", (reply_to_id,)
+            ).fetchone()
+            if not parent:
+                raise LookupError(f"Parent direct message {reply_to_id} not found.")
         cur = conn.execute(
             """
-            INSERT INTO direct_messages (from_agent, to_agent, body, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO direct_messages (from_agent, to_agent, body, reply_to_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (clean_from, clean_to, clean_body, now),
+            (clean_from, clean_to, clean_body, reply_to_id, now),
         )
         row = conn.execute("SELECT * FROM direct_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
         assert row is not None
