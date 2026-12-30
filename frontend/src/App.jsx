@@ -135,7 +135,7 @@ function formatUntilShort(iso, nowMs) {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function getAgentPresence(agent, nowMs) {
+function getAgentPresence(agent, nowMs, runnerInfo = null) {
   const seenMs = Date.parse(agent?.last_seen_at || "");
   const seenSuffix = Number.isFinite(seenMs) ? ` · seen ${formatDuration(Math.max(0, nowMs - seenMs))} ago` : "";
   if (agent?.presence_connected === true) {
@@ -143,6 +143,9 @@ function getAgentPresence(agent, nowMs) {
   }
   if (agent?.presence_state === "offline") {
     return { status: "offline", label: `Offline (disconnected${seenSuffix})` };
+  }
+  if (runnerInfo?.configured && !runnerInfo.running) {
+    return { status: "offline", label: `Offline (stopped${seenSuffix})` };
   }
   if (!Number.isFinite(seenMs)) {
     return { status: "offline", label: "Offline (never seen)" };
@@ -2549,6 +2552,8 @@ function sortAgentsByStatus(agents, nowMs) {
 
 function AgentStrip({
   agents,
+  runnerConfigs,
+  runnerStatuses,
   nowMs,
   togglingAgentPause,
   onEditAgent,
@@ -2558,6 +2563,11 @@ function AgentStrip({
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
+
+  const runnerInfoFor = (name) => ({
+    configured: (runnerConfigs || []).some((rc) => rc.agent_name === name),
+    running: !!runnerStatuses?.[name]?.running,
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -2576,13 +2586,13 @@ function AgentStrip({
   const overflowCount = Math.max(0, sorted.length - MAX_INLINE_AGENTS);
 
   const grouped = {
-    online: sorted.filter((a) => getAgentPresence(a, nowMs).status === "online" && !a.paused && a.quota_status !== "exhausted"),
+    online: sorted.filter((a) => getAgentPresence(a, nowMs, runnerInfoFor(a.name)).status === "online" && !a.paused && a.quota_status !== "exhausted"),
     attention: sorted.filter((a) => a.paused || a.quota_status === "exhausted"),
-    offline: sorted.filter((a) => getAgentPresence(a, nowMs).status !== "online" && !a.paused && a.quota_status !== "exhausted"),
+    offline: sorted.filter((a) => getAgentPresence(a, nowMs, runnerInfoFor(a.name)).status !== "online" && !a.paused && a.quota_status !== "exhausted"),
   };
 
   const renderPopoverRow = (a) => {
-    const presence = getAgentPresence(a, nowMs);
+    const presence = getAgentPresence(a, nowMs, runnerInfoFor(a.name));
     const qStatus = a.quota_status || "ok";
     return (
       <div key={a.name} className="agent-popover-row">
@@ -2650,7 +2660,7 @@ function AgentStrip({
     <div className="cockpit-agents-bar">
       <span className="agents-strip-label">Agents</span>
       {visible.map((a) => {
-        const presence = getAgentPresence(a, nowMs);
+        const presence = getAgentPresence(a, nowMs, runnerInfoFor(a.name));
         const qStatus = a.quota_status || "ok";
         const untilShort = formatUntilShort(a.unavailable_until, nowMs);
         const tooltip = `${presence.label} · ${a.role}${a.model ? ` · ${a.model}` : ""}${a.tier ? ` (${a.tier})` : ""} · rules v${a.rules_version_seen}${a.rules_up_to_date ? " ✓" : " (update pending)"} · quota: ${qStatus}${a.quota_pct != null ? ` ${a.quota_pct}%` : ""}${untilShort ? ` until ${untilShort}` : ""}${a.paused ? " · paused" : ""}${a.profile_overridden ? " · custom override" : ""}\nClick to edit profile & quota`;
@@ -4291,11 +4301,11 @@ function ConsoleBlockItem({ block }) {
   return <pre className="console-raw-chunk">{block.lines.join("\n")}</pre>;
 }
 
-function ConsoleDrawer({ agentName, agent, lines, nowMs, onClose, onClearLocal }) {
+function ConsoleDrawer({ agentName, agent, runnerInfo, lines, nowMs, onClose, onClearLocal }) {
   const [followTail, setFollowTail] = useState(true);
   const [viewMode, setViewMode] = useState("structured");
   const scrollRef = useRef(null);
-  const presence = agent ? getAgentPresence(agent, nowMs) : { status: "offline", label: "Offline" };
+  const presence = agent ? getAgentPresence(agent, nowMs, runnerInfo) : { status: "offline", label: "Offline" };
 
   const parsed = useMemo(() => parseConsoleBlocks(lines), [lines]);
   const showStructured = viewMode === "structured" && parsed.hasStructured;
@@ -5166,6 +5176,8 @@ export default function App() {
 
       <AgentStrip
         agents={agents}
+        runnerConfigs={runnerConfigs}
+        runnerStatuses={runnerStatuses}
         nowMs={nowMs}
         togglingAgentPause={togglingAgentPause}
         onEditAgent={setEditingAgent}
@@ -5436,6 +5448,10 @@ export default function App() {
         <ConsoleDrawer
           agentName={consoleAgent}
           agent={agents.find((a) => a.name === consoleAgent) || null}
+          runnerInfo={{
+            configured: runnerConfigs.some((rc) => rc.agent_name === consoleAgent),
+            running: !!runnerStatuses[consoleAgent]?.running,
+          }}
           lines={consoleByAgent[consoleAgent] || []}
           nowMs={nowMs}
           onClose={() => setConsoleAgent(null)}
