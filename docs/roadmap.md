@@ -28,8 +28,8 @@ Tracked enhancements for future releases. Completed features are documented in [
   - Pairs directly with `per_task` worktrees and Resource Leases: a task runs when all `blocked_by` tasks are `done` **and** all `requires` resources are free.
   - Left-rail UI shows compact `blocked by` / `Ready` badges.
 
-### 3. Supervisor Session Runner & Auto-Rotation (`--rotate-every N`) (`v0.6.x` — High Value)
-- **Status:** Planned
+### 3. Supervisor Session Runner & Auto-Rotation (`--rotate-every N`) (`v0.6.x` — Shipped)
+- **Status:** Completed — see [AGENTS.md §6](../AGENTS.md#6-persistent-cli-runner-backendagent_runnerpy).
 - **Problem:** Keeping a single supervisor chat session alive for an entire milestone inflates context across every review, test run, and wakeup, rapidly burning high-tier token quotas.
 - **Proposed Design:**
   - Extend `agent_runner.py` with `--role supervisor` and `--rotate-every N` (zero extra LLM agent needed):

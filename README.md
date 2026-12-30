@@ -86,6 +86,17 @@ The board delivers all protocol rules automatically on `register_agent`, so the 
 ### Supervisor Agent — Resume an Existing Backlog
 > Resume as `supervisor` on `ai-crew-deck` (`register_agent` first and follow the board's rules). Call `get_board()`, check `list_agents()` and `get_metrics()`, and continue the active milestone with the available worker(s).
 
+### Supervisor Agent — Option B: Persistent Rotating Runner (`agent_runner.py --role supervisor`)
+Runs fresh, tiny-context supervisor CLI turns automatically only when a review, question, alert, or human direct message arrives—avoiding single-session context bloat across long milestones:
+```powershell
+python backend/agent_runner.py `
+  --role supervisor `
+  --workspace <path-to-workspace> `
+  --rotate-every 3 `
+  --cmd-timeout 600 `
+  --cmd "<your-supervisor-cli-command>"
+```
+
 ### Worker Agent — Option A: Conversational Chat
 > Act as `worker-1` (`role="worker"`) on `ai-crew-deck` for workspace `<path-to-workspace>` (`register_agent` first and follow the board's rules). Pick up tasks assigned to `worker-1` and keep waiting for the next one until I tell you to stop.
 

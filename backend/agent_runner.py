@@ -516,6 +516,100 @@ def _parse_iso_utc(value: str | None) -> datetime | None:
         return None
 
 
+SUPERVISOR_ACTIONABLE_KINDS = {"review_request", "question", "error"}
+
+
+def _is_supervisor_actionable(msg: dict[str, Any]) -> bool:
+    kind = (msg.get("kind") or "").strip().lower()
+    if kind in SUPERVISOR_ACTIONABLE_KINDS:
+        return True
+    if kind == "status":
+        sender = (msg.get("from_agent") or "").strip().lower()
+        body_low = (msg.get("body") or "").lower()
+        if sender == "board" or "on_hold" in body_low:
+            return True
+    return False
+
+
+def _format_dm_block(direct_messages: list[dict[str, Any]] | None, agent: str) -> str:
+    if not direct_messages:
+        return ""
+    dm_lines = [
+        f"- [DM #{m.get('id', '?')}"
+        + (f" reply_to=#{m['reply_to_id']}" if m.get("reply_to_id") else "")
+        + f"] {m.get('from_agent', 'human')} -> {m.get('to_agent', agent)}: {m.get('body', '')}"
+        for m in direct_messages
+    ]
+    return "## Direct Messages from Human (Read First)\n" + "\n".join(dm_lines) + "\n\n"
+
+
+def build_supervisor_prompt(
+    *,
+    agent: str,
+    workspace: Path,
+    trigger_kind: str,
+    trigger_body: str,
+    rules_text: str,
+    cycle_num: int,
+    approvals_in_cycle: int,
+    rotate_every: int,
+    task: dict[str, Any] | None = None,
+    queue_summary: str = "",
+    direct_messages: list[dict[str, Any]] | None = None,
+) -> str:
+    dm_block = _format_dm_block(direct_messages, agent)
+    cycle_label = (
+        f"Cycle #{cycle_num} ({approvals_in_cycle}/{rotate_every} approvals before rotation)"
+        if rotate_every > 0
+        else f"Cycle #{cycle_num} (fresh context per turn)"
+    )
+
+    task_block = ""
+    if task is not None:
+        wt_info = ""
+        if task.get("worktree_path") or task.get("worktree_branch"):
+            wt_info = f"- Worktree: `{task.get('worktree_path') or '(none)'}` (branch: `{task.get('worktree_branch') or '(none)'}`)\n"
+        dep_info = ""
+        if task.get("blocked_by_numbers"):
+            dep_info = f"- Blocked by: {', '.join(task['blocked_by_numbers'])}\n"
+        res_info = ""
+        if task.get("required_resources"):
+            res_info = f"- Required resources: {', '.join(task['required_resources'])}\n"
+        messages = task.get("messages", [])
+        hist = "\n".join(
+            f"- [#{m['id']} {m['kind']}] {m['from_agent']} -> {m['to_agent']}: {m['body']}"
+            for m in messages[-8:]
+        ) or "(no prior messages)"
+        task_block = (
+            f"## Active Task\n"
+            f"- Task ID: {task['id']} (`M{task['milestone_number']}/{task['task_number']}`)\n"
+            f"- Title: {task['title']}\n"
+            f"- Status: {task['status']} | Assigned: {task.get('assigned_agent') or 'unassigned'}\n"
+            f"- Review rounds: {task.get('review_rounds', 0)}/{task.get('max_review_rounds', 5)}\n"
+            f"{wt_info}{dep_info}{res_info}"
+            f"{_format_checkpoint_block(task.get('checkpoint'))}"
+            f"## Recent Conversation\n{hist}\n\n"
+        )
+
+    queue_block = f"## Queue Snapshot\n{queue_summary}\n\n" if queue_summary else ""
+    return (
+        f"You are `{agent}` (role=`supervisor`) operating in workspace `{workspace}` via `ai-crew-deck` MCP tools.\n"
+        f"This invocation is driven by an outer zero-idle runner ({cycle_label}).\n"
+        f"Handle THIS event completely and exit the turn (do NOT loop on `wait_for_updates`).\n\n"
+        f"{dm_block}"
+        f"## Trigger ({trigger_kind})\n"
+        f"{trigger_body}\n\n"
+        f"{task_block}"
+        f"{queue_block}"
+        f"## What to do now\n"
+        f"1. Call `register_agent(agent=\"{agent}\", role=\"supervisor\")` (already registered by runner, or skip if not needed) and inspect live state via `get_board()` / `get_metrics()` / `list_agents()` as needed.\n"
+        f"2. Handle the trigger above per protocol rules (review diffs carefully, answer questions, resolve `board` alerts/conflicts, act on `direct_messages`, or activate ready `backlog` tasks).\n"
+        f"3. Keep messages concise. Once handled (no further action pending in this turn), exit cleanly so the runner waits at zero token cost.\n\n"
+        f"## Live AICrewDeck Protocol Rules\n"
+        f"{rules_text}\n"
+    )
+
+
 def _format_checkpoint_block(checkpoint: dict[str, Any] | None) -> str:
     if not checkpoint:
         return ""
@@ -765,9 +859,10 @@ def invoke_worker_cli(
             return 127, False, [f"executable '{exe}' not found on PATH"]
 
         log("INFO", f"Launching: {exe} (cwd={workspace})")
-        streamer = _ActivityStreamer(api_base, task_id)
-        streamer.start()
-        streamer.push(f"[runner] Launching {exe} for task #{task_id}...")
+        if task_id > 0:
+            streamer = _ActivityStreamer(api_base, task_id)
+            streamer.start()
+            streamer.push(f"[runner] Launching {exe} for task #{task_id}...")
 
         child_env = {**os.environ, **(extra_env or {})} if extra_env else None
         proc = subprocess.Popen(
@@ -807,7 +902,8 @@ def invoke_worker_cli(
             for line in proc.stdout:
                 print(line, end="", flush=True)
                 recent_lines.append(line.rstrip("\r\n"))
-                streamer.push(line)
+                if streamer is not None:
+                    streamer.push(line)
 
             rc = proc.wait()
         finally:
@@ -817,9 +913,11 @@ def invoke_worker_cli(
         if timed_out_flag.is_set():
             msg_to = f"[runner] CLI timed out after {timeout_sec}s and was terminated."
             recent_lines.append(msg_to)
-            streamer.push(msg_to)
+            if streamer is not None:
+                streamer.push(msg_to)
             return 124, False, list(recent_lines)
-        streamer.push(f"[runner] CLI exited with code {rc}.")
+        if streamer is not None:
+            streamer.push(f"[runner] CLI exited with code {rc}.")
         level = "INFO" if rc == 0 else "WARN"
         log(level, f"CLI exited with code {rc}")
         return rc, False, list(recent_lines)
@@ -1415,6 +1513,194 @@ def _scan_and_process_queued(
     return any_ran, False, None, current_tid
 
 
+def _build_supervisor_queue_snapshot(client: httpx.Client, milestone: int) -> tuple[str, list[dict[str, Any]]]:
+    params: dict[str, Any] = {}
+    if milestone > 0:
+        params["milestone_number"] = milestone
+    tasks = client.get("/api/tasks", params=params, timeout=15.0).json().get("tasks", [])
+    interesting = [
+        t for t in tasks
+        if t.get("status") in ("in_review", "needs_info", "on_hold") or t.get("is_ready")
+    ]
+    if not interesting:
+        return "(no pending reviews, questions, holds, or ready backlog tasks)", []
+    lines = []
+    for t in interesting[:15]:
+        tag = "READY" if t.get("is_ready") else t["status"]
+        lines.append(f"- [#{t['id']} {t['task_number']}] ({tag}) {t['title']} — assigned: {t.get('assigned_agent') or 'unassigned'}")
+    return "\n".join(lines), interesting
+
+
+def _run_supervisor_loop(
+    client: httpx.Client,
+    args: argparse.Namespace,
+    api_base: str,
+    workspace: Path,
+    *,
+    wait_sec: int,
+    rules_version: int,
+    rules_text: str,
+    cursor: int,
+) -> int:
+    rotate_every = max(0, int(getattr(args, "rotate_every", 3) or 0))
+    cycle_num = 1
+    approvals_in_cycle = 0
+    total_approvals = 0
+    pending_direct: list[dict[str, Any]] = []
+
+    def _run_turn(
+        *,
+        trigger_kind: str,
+        trigger_body: str,
+        task_id: int = 0,
+        dms: list[dict[str, Any]] | None = None,
+    ) -> tuple[bool, bool]:
+        nonlocal cycle_num, approvals_in_cycle, total_approvals
+        if _is_agent_paused(client, args.agent):
+            log("INFO", f"Supervisor '{args.agent}' is paused — deferring {trigger_kind}.")
+            return False, False
+        task_obj = fetch_task_detail(client, task_id, args.agent) if task_id > 0 else None
+        if task_obj and args.milestone > 0 and task_obj.get("milestone_number") != args.milestone:
+            return False, False
+        pre_status = task_obj.get("status", "") if task_obj else ""
+        q_summary, _ = _build_supervisor_queue_snapshot(client, args.milestone)
+        prompt = build_supervisor_prompt(
+            agent=args.agent,
+            workspace=workspace,
+            trigger_kind=trigger_kind,
+            trigger_body=trigger_body,
+            rules_text=rules_text,
+            cycle_num=cycle_num,
+            approvals_in_cycle=approvals_in_cycle,
+            rotate_every=rotate_every,
+            task=task_obj,
+            queue_summary=q_summary,
+            direct_messages=dms,
+        )
+        log(
+            "INFO",
+            f"Supervisor turn (cycle #{cycle_num}, {approvals_in_cycle}/{rotate_every or '∞'} approvals) "
+            f"— trigger={trigger_kind}" + (f" task=#{task_id}" if task_id > 0 else ""),
+        )
+        rc, interrupted, recent_lines = invoke_worker_cli(
+            args, api_base, task_id, workspace, prompt
+        )
+        if not args.dry_run and rc != 0:
+            is_quota, quota_line, until_ts, _ = _detect_quota_exhaustion(recent_lines)
+            if is_quota:
+                log("WARN", f"Supervisor quota exhausted (retry at {until_ts or 'unknown'}): {quota_line[:160]}")
+                try:
+                    client.post(
+                        f"/api/agents/{args.agent}/quota",
+                        json={
+                            "quota_status": "exhausted",
+                            "unavailable_until": until_ts,
+                            "quota_note": quota_line[:600],
+                        },
+                        timeout=5.0,
+                    )
+                except Exception:
+                    pass
+        if not args.dry_run and task_id > 0:
+            try:
+                post_status = fetch_task_detail(client, task_id, args.agent).get("status", "")
+            except Exception:
+                post_status = ""
+            if pre_status != "done" and post_status == "done":
+                approvals_in_cycle += 1
+                total_approvals += 1
+                log("INFO", f"Task #{task_id} approved ({approvals_in_cycle}/{rotate_every or '∞'} in cycle #{cycle_num}, {total_approvals} total).")
+                if rotate_every > 0 and approvals_in_cycle >= rotate_every:
+                    log(
+                        "INFO",
+                        f"[ROTATE] Reached {rotate_every} approved task(s) — rotating to fresh supervisor cycle #{cycle_num + 1} (0 carried context).",
+                    )
+                    cycle_num += 1
+                    approvals_in_cycle = 0
+        return True, interrupted
+
+    # Startup scan: handle queued reviews / questions / holds / ready backlog tasks immediately.
+    if _wait_while_agent_paused(client, args.agent):
+        board = client.get("/api/board", timeout=15.0).json()
+        cursor = max(cursor, int(board.get("last_message_id", cursor)))
+
+    q_summary, pending_tasks = _build_supervisor_queue_snapshot(client, args.milestone)
+    if pending_tasks:
+        first = pending_tasks[0]
+        ran, intr = _run_turn(
+            trigger_kind="startup_scan",
+            trigger_body=f"Startup scan found {len(pending_tasks)} task(s) needing supervisor attention.",
+            task_id=int(first["id"]),
+        )
+        if intr or (ran and args.once):
+            return 0
+
+    log(
+        "INFO",
+        f"Supervisor listening (since_id={cursor}, wait={wait_sec}s, rotate_every={rotate_every or 'per-turn'})... Ctrl+C to stop.",
+    )
+    while True:
+        try:
+            wait_until_unpaused(client, args.agent)
+            if _is_agent_paused(client, args.agent):
+                _wait_while_agent_paused(client, args.agent)
+                board_tail = int(client.get("/api/board", timeout=15.0).json().get("last_message_id", cursor))
+                cursor = max(cursor, board_tail)
+                continue
+
+            data = fetch_inbox_interruptible(
+                client,
+                agent=args.agent,
+                since_id=cursor,
+                wait_sec=wait_sec,
+            )
+        except KeyboardInterrupt:
+            log("INFO", "Stopped.")
+            return 0
+        except Exception as exc:
+            log("WARN", f"Connection error ({exc}); retrying in 2s...")
+            time.sleep(2.0)
+            continue
+
+        if data.get("rules_updated") and data.get("rules"):
+            rules_version = data["rules_version"]
+            rules_text = data["rules"]["combined"]
+            log("INFO", f"Reloaded live protocol rules v{rules_version}.")
+
+        cursor = max(cursor, int(data.get("last_id", cursor)))
+        for dm in data.get("direct_messages", []) or []:
+            pending_direct.append(dm)
+            log("INFO", f"Direct message received from {dm.get('from_agent', 'human')}: {str(dm.get('body', ''))[:160]}")
+
+        messages = data.get("messages", [])
+        actionable = [m for m in messages if _is_supervisor_actionable(m)]
+
+        if actionable:
+            for msg in actionable:
+                ran, intr = _run_turn(
+                    trigger_kind=msg.get("kind", "status"),
+                    trigger_body=msg.get("body", ""),
+                    task_id=int(msg["task_id"]),
+                    dms=pending_direct or None,
+                )
+                if ran:
+                    pending_direct.clear()
+                if intr or (ran and args.once):
+                    return 0
+        elif pending_direct:
+            # Wake supervisor immediately when human leaves a direct message (even with no task event).
+            ran, intr = _run_turn(
+                trigger_kind="direct_message",
+                trigger_body="New direct message(s) received from human.",
+                task_id=0,
+                dms=pending_direct,
+            )
+            if ran:
+                pending_direct.clear()
+            if intr or (ran and args.once):
+                return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Long-polling CLI runner that executes --cmd only when work arrives."
@@ -1426,7 +1712,23 @@ def main() -> int:
         required=True,
         help="Target workspace or repository directory.",
     )
-    parser.add_argument("--agent", default="worker-1", help="Worker agent name (default: worker-1).")
+    parser.add_argument(
+        "--role",
+        default="worker",
+        choices=["worker", "supervisor"],
+        help="Agent role for this runner (default: worker). Use 'supervisor' for auto-rotating headless review turns.",
+    )
+    parser.add_argument(
+        "--agent",
+        default="",
+        help="Agent name (defaults to 'worker-1' for worker, 'supervisor' for supervisor).",
+    )
+    parser.add_argument(
+        "--rotate-every",
+        type=int,
+        default=3,
+        help="For --role supervisor: rotate cycle counter after N approved tasks (0 = fresh cycle every turn, default: 3).",
+    )
     parser.add_argument("--api", default=DEFAULT_API_URL, help="Task Board API base URL.")
     parser.add_argument(
         "--cmd",
@@ -1478,6 +1780,8 @@ def main() -> int:
         help="Optional per-invocation timeout in seconds (0 = unlimited). Kills hung child process trees and checkpoints on_hold.",
     )
     args = parser.parse_args()
+    if not args.agent.strip():
+        args.agent = "supervisor" if args.role == "supervisor" else "worker-1"
 
     if not args.cmd:
         parser.error("Provide --cmd \"...\" or set the AICREWDECK_AGENT_CMD environment variable.")
@@ -1581,7 +1885,7 @@ def _run_main_loop(
                     "/api/agents/register",
                     json={
                         "name": args.agent,
-                        "role": "worker",
+                        "role": args.role,
                         "model": model_default or None,
                         "tier": args.tier or None,
                         "capabilities": args.capabilities or None,
@@ -1609,10 +1913,27 @@ def _run_main_loop(
         agent_info = reg_data.get("agent", {})
         log(
             "INFO",
-            f"Registered '{args.agent}' (role=worker, rules v{rules_version}, "
+            f"Registered '{args.agent}' (role={args.role}, rules v{rules_version}, "
             f"model={agent_info.get('model') or 'default'}, tier={agent_info.get('tier') or 'unset'}) "
             f"| workspace={workspace} | api={api_base}",
         )
+
+        if args.role == "supervisor":
+            if args.from_beginning:
+                sup_cursor = 0
+            else:
+                board = client.get("/api/board", timeout=15.0).json()
+                sup_cursor = int(board.get("last_message_id", 0))
+            return _run_supervisor_loop(
+                client,
+                args,
+                api_base,
+                workspace,
+                wait_sec=wait_sec,
+                rules_version=rules_version,
+                rules_text=rules_text,
+                cursor=sup_cursor,
+            )
 
         # Auto-enable per_task isolated sibling worktrees for git-backed milestones (unless opted out).
         if not args.no_worktrees and not args.dry_run and args.milestone > 0:
