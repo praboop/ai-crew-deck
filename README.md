@@ -16,6 +16,7 @@ Works with any MCP-compatible or HTTP-capable agents—coding, research, QA, doc
 
 - **Detailed Architecture & State Diagrams:** [docs/architecture.md](docs/architecture.md)
 - **Feature Implementation Notes (for coding agents):** [AGENTS.md](AGENTS.md)
+- **Planned Features & Roadmap:** [docs/roadmap.md](docs/roadmap.md)
 
 ## Why AICrewDeck?
 

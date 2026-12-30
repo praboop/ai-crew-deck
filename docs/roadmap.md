@@ -1,0 +1,46 @@
+# AICrewDeck Roadmap & Planned Features
+
+Tracked enhancements for future releases. Completed features are documented in [AGENTS.md](../AGENTS.md) and [docs/architecture.md](architecture.md).
+
+> **Design constraints:** Keep every feature general-purpose (`supervisor` / `worker` roles only, zero hardcoded project names, tool names, or vendor presets) and optimize for zero idle LLM token usage.
+
+## Planned (Prioritized)
+
+### 1. Generalized Resource Leases & Port Pools (`v0.5.x` — High Priority)
+- **Status:** Planned
+- **Problem:** Shared non-cloneable tools (SDKs, compilers, emulators, physical devices, GPUs) and local server ports (`localhost:8000`, `5173`) collide when parallel workers run inside isolated worktrees. Today workers rely on ad-hoc repo lock files that stall indefinitely when a command hangs or a runner crashes, wasting worker and supervisor turns.
+- **Proposed Design:**
+  - Milestone- or board-level resource configuration (alongside **⎇ Worktrees**):
+    - **Exclusive / counted leases** (`kind: "lease"`, `capacity: 1..N`, configurable TTL) — e.g., SDK lock, device lock, build toolchain slot.
+    - **Port pools** (`kind: "port_pool"`, range + ports per worktree) — allocates unique ports per active worktree and injects them as environment variables into `agent_runner.py`, reclaiming them on `approve_task` / `worktree_remove`.
+  - Task field `requires: [resource_name, ...]`: the runner/board checks lease availability **before** launching a worker CLI so blocked tasks wait silently at zero token cost and wake immediately on release.
+  - Ties into live SSE presence + TTL so dead/crashed owners auto-release stale leases cleanly (with optional supervisor notice).
+  - Optional per-command timeout in `agent_runner.py` / resource settings to stop hung child commands deterministically.
+  - UI pill showing active holders + 1-click **Force Release** for the human operator.
+
+### 2. DAG Task Dependencies (`blocked_by`) (`v0.5.x` — Medium Priority)
+- **Status:** Planned
+- **Problem:** Sequential `backlog` activation forces the supervisor to manually track which tasks depend on which and prevents parallel workers from automatically picking up independent unblocked tasks.
+- **Proposed Design:**
+  - `task_dependencies(task_id, blocked_by_task_id)` table with cycle detection on `create_task` / `update_task`.
+  - On `approve_task`, the board computes every downstream `backlog` task whose dependencies are all `done` and returns `newly_unblocked_tasks`.
+  - Default mode keeps newly unblocked tasks flagged **Ready** (so the supervisor performs a quick just-in-time relevance check before activation), with an optional `auto_activate` toggle for well-specified graphs.
+  - Pairs directly with `per_task` worktrees and Resource Leases: a task runs when all `blocked_by` tasks are `done` **and** all `requires` resources are free.
+  - Left-rail UI shows compact `blocked by` / `Ready` badges.
+
+### 3. Supervisor Session Runner & Auto-Rotation (`--rotate-every N`) (`v0.6.x` — High Value)
+- **Status:** Planned
+- **Problem:** Keeping a single supervisor chat session alive for an entire milestone inflates context across every review, test run, and wakeup, rapidly burning high-tier token quotas.
+- **Proposed Design:**
+  - Extend `agent_runner.py` with `--role supervisor` and `--rotate-every N` (zero extra LLM agent needed):
+    - Reuses existing long-poll inbox (`GET /api/inbox?wait=60`), single-instance lock, live SSE presence stream, quota probe, live output streaming, and `direct_messages` delivery.
+    - Spawns a **fresh, tiny-context supervisor CLI invocation** when actionable supervisor events arrive (`review_request`, `question`, `on_hold`, `board` alerts, unread `direct_messages`, or newly unblocked tasks) — or rotates the persistent session every `N` approved tasks.
+    - Because all state, backlog, diffs, and history live in SQLite and git, every rotated session picks up cleanly via `register_agent` + `get_board()`.
+  - Deterministic Python handles watching, counting `N`, cooldowns, and restarts with **zero idle tokens**.
+
+## Under Evaluation (Future / Optional)
+
+### 4. Event-Driven Triage / "Scrum Master" Agent
+- **Status:** Under evaluation
+- **Rationale:** Routine monitoring (counting completed tasks, rotating supervisor sessions, checking heartbeats/SSE disconnects, expiring leases) belongs in deterministic backend/runner code (#1–#3 above), **not** an always-on LLM loop.
+- **Where an LLM triage role *might* help later:** Only as an **exception-triggered** helper (not polling!) for ambiguous escalations—summarizing stalled milestones for the human, suggesting task splits, or flagging scope conflicts in incoming human direct messages.

@@ -1,6 +1,6 @@
 # Agent Implementation Notes (`AICrewDeck`)
 
-> **Maintenance rule for coding agents:** Before changing a feature, read its section below and [docs/architecture.md](docs/architecture.md). After changing behavior, contracts, endpoints, MCP tools, or state transitions, **update the affected section here** (and diagrams in `docs/architecture.md` if flows change). Keep [README.md](README.md) plain-English and high-level—avoid moving implementation details back into `README.md`.
+> **Maintenance rule for coding agents:** Before changing a feature, read its section below and [docs/architecture.md](docs/architecture.md). Planned (unbuilt) features are tracked in [docs/roadmap.md](docs/roadmap.md). After changing behavior, contracts, endpoints, MCP tools, or state transitions, **update the affected section here** (and diagrams in `docs/architecture.md` if flows change). Keep [README.md](README.md) plain-English and high-level—avoid moving implementation details back into `README.md`.
 
 ## Global Constraints
 - Keep this repo **general-purpose** (`supervisor` / `worker` roles only). Never hardcode project names or vendor presets (`agy`, `codex`, `copilot`, etc.) into code or `DEFAULT_RULES`.
