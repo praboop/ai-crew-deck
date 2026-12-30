@@ -2543,16 +2543,11 @@ function NewTaskModal({ onClose, onCreated }) {
   );
 }
 
-function sortAgentsByStatus(agents, nowMs) {
-  const rank = (a) => {
-    const p = getAgentPresence(a, nowMs).status;
-    if (p === "online" && !a.paused && a.quota_status !== "exhausted") return 0;
-    if (p === "online") return 1;
-    if (a.paused || a.quota_status === "exhausted") return 2;
-    if (p === "idle") return 3;
-    return 4;
-  };
-  return [...agents].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+function sortAgentsByStatus(agents) {
+  const roleRank = (a) => (a.role === "supervisor" ? 0 : 1);
+  return [...agents].sort(
+    (a, b) => roleRank(a) - roleRank(b) || a.name.localeCompare(b.name)
+  );
 }
 
 function AgentStrip({
