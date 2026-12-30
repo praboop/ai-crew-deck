@@ -2747,6 +2747,7 @@ function InboxDrawer({
   initialTab,
   initialRecipient,
   attentionItems,
+  humanTaskMessages,
   directMessages,
   agents,
   onClose,
@@ -2815,16 +2816,39 @@ function InboxDrawer({
     [attentionItems]
   );
 
-  // Build unified stream ordered chronologically (direct + non-direct attention).
+  // Build unified stream ordered chronologically.
+  // 'All' keeps answered human task messages visible (normal weight) so replies never vanish!
   const unifiedItems = useMemo(() => {
     const items = [];
-    if (filter === "all" || filter === "action") {
+    if (filter === "action") {
       for (const a of nonDirectAttention) {
         items.push({
           streamKey: a.key,
           streamType: "action",
           ts: Date.parse(a.createdAt || "") || 0,
           item: a,
+        });
+      }
+    } else if (filter === "all") {
+      const seenMsgIds = new Set();
+      for (const a of nonDirectAttention) {
+        if (a.type === "task_msg" && a.messageId) {
+          seenMsgIds.add(a.messageId);
+        }
+        items.push({
+          streamKey: a.key,
+          streamType: "action",
+          ts: Date.parse(a.createdAt || "") || 0,
+          item: a,
+        });
+      }
+      for (const hm of humanTaskMessages || []) {
+        if (seenMsgIds.has(hm.messageId)) continue;
+        items.push({
+          streamKey: hm.key,
+          streamType: "task_history",
+          ts: Date.parse(hm.createdAt || "") || 0,
+          item: hm,
         });
       }
     }
@@ -2839,7 +2863,7 @@ function InboxDrawer({
       }
     }
     return items.sort((a, b) => a.ts - b.ts);
-  }, [filter, nonDirectAttention, directMessages]);
+  }, [filter, nonDirectAttention, humanTaskMessages, directMessages]);
 
   function scrollToDm(dmId) {
     const el = dmRefs.current[dmId];
@@ -2992,20 +3016,36 @@ function InboxDrawer({
               }
 
               const item = entry.item;
-              const isTaskMsg = item.type === "task_msg" && item.taskId;
+              const isHistory = entry.streamType === "task_history";
+              const isTaskMsg = (item.type === "task_msg" || isHistory) && item.taskId;
+              const isOutgoingTask = isHistory && item.fromAgent === "human";
               const isReplyingHere = activeTaskReplyKey === item.key;
               return (
-                <div key={entry.streamKey} className={`unified-msg escalation is-unread ${item.cls || ""}`}>
+                <div
+                  key={entry.streamKey}
+                  className={`unified-msg ${isHistory ? (isOutgoingTask ? "outgoing is-read" : "incoming is-read") : "escalation is-unread"} ${item.cls || ""}`}
+                >
                   <div className="msg-meta">
                     <span className="msg-route">
                       {item.taskNumber && <span className="task-badge-inline">{item.taskNumber}</span>}
-                      <strong>{item.title}</strong>
+                      {isHistory ? (
+                        <span>
+                          {item.fromAgent} <span className="msg-arrow">→</span> {item.toAgent}
+                        </span>
+                      ) : (
+                        <strong>{item.title}</strong>
+                      )}
                     </span>
-                    <span className="msg-time">{item.timeLabel}</span>
+                    <span className="msg-time" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <span>{item.timeLabel}</span>
+                      {isHistory && !isOutgoingTask && item.answered && (
+                        <span className="dm-state-read" title="Answered on task">✓ answered</span>
+                      )}
+                    </span>
                   </div>
-                  <p className="msg-text msg-text-unread">{item.body}</p>
+                  <p className={`msg-text ${isHistory ? "" : "msg-text-unread"}`}>{item.body}</p>
                   <div className="unified-msg-actions">
-                    {isTaskMsg && (
+                    {isTaskMsg && !isOutgoingTask && (
                       <button
                         type="button"
                         className="tiny-link-btn"
@@ -3823,6 +3863,33 @@ export default function App() {
     return items;
   }, [allTasks, agents, directMessages, proposals]);
 
+  // Recent task messages involving human (kept visible in All view even after replying).
+  const humanTaskMessages = useMemo(() => {
+    const out = [];
+    for (const t of allTasks) {
+      const msgs = t.messages || [];
+      for (let i = 0; i < msgs.length; i += 1) {
+        const m = msgs[i];
+        if (m.to_agent !== "human" && m.from_agent !== "human") continue;
+        const answered = m.to_agent === "human" && msgs.slice(i + 1).some((x) => x.from_agent === "human");
+        out.push({
+          key: `th-${m.id}`,
+          type: "task_msg",
+          taskId: t.id,
+          taskNumber: t.task_number,
+          messageId: m.id,
+          fromAgent: m.from_agent,
+          toAgent: m.to_agent,
+          body: m.body,
+          answered,
+          createdAt: m.created_at,
+          timeLabel: formatTime(m.created_at),
+        });
+      }
+    }
+    return out.sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || "")).slice(-50);
+  }, [allTasks]);
+
   // Update browser tab title when attention items need human action
   useEffect(() => {
     document.title = attentionItems.length > 0 ? `(${attentionItems.length}) AICrewDeck` : "AICrewDeck";
@@ -4356,6 +4423,7 @@ export default function App() {
           initialTab={inboxInitTab}
           initialRecipient={inboxRecipient}
           attentionItems={attentionItems}
+          humanTaskMessages={humanTaskMessages}
           directMessages={directMessages}
           agents={agents}
           onClose={() => setShowInbox(false)}
