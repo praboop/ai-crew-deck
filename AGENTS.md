@@ -44,7 +44,7 @@
 
 ### 6. Persistent CLI Runner (`backend/agent_runner.py`)
 - **Behavior:** Explicit `--cmd` (or `AICREWDECK_AGENT_CMD`, fallback `TASKBOARD_AGENT_CMD`) with zero vendor presets. Supports `{prompt}`, `{prompt_file}` (UTF-8 temp file, auto-deleted), `{workspace}` (resolves to task `worktree_path` when active), or `stdin` fallback.
-- **Windows quoting:** `_substitute_cmd` strips matching outer quotes retained by `shlex.split(..., posix=False)`. In PowerShell 5.1, escape inner quotes inside `--cmd '...'` with `\"` (or use `$env:TASKBOARD_AGENT_CMD`).
+- **Windows quoting & encoding:** `_substitute_cmd` strips matching outer quotes retained by `shlex.split(..., posix=False)`. In PowerShell 5.1, escape inner quotes inside `--cmd '...'` with `\"` (or use `$env:AICREWDECK_AGENT_CMD`). `_configure_stdio_utf8()` reconfigures `sys.stdout` and `sys.stderr` to `utf-8` (`errors="replace"`) on import so Unicode CLI output (`•`, `—`, `↑`, `↓`, `✓`) never crashes Windows `cp1252` consoles.
 - **Live output:** `_ActivityStreamer` batches stdout/stderr lines to `POST /api/tasks/{id}/activity` (200-line in-memory ring buffer in `EventHub`, streamed via SSE `task_activity`, zero DB bloat).
 - **Ctrl+C & reconnect:** `fetch_inbox_interruptible` runs blocking `httpx` long-poll on a daemon thread while main thread waits in `0.2s` slices (~25ms Ctrl+C exit on Windows). Reconnect loop checks `GET /api/health` every `2s`.
 - **Flags:** `--workspace`, `--agent`, `--api`, `--cmd`, `--model`, `--tier`, `--capabilities`, `--notes`, `--milestone` (default `0` = all active tasks), `--wait`, `--max-runs-per-task` (default `8`), `--from-beginning`, `--once`, `--dry-run`, `--no-worktrees`, `--copy-files`.

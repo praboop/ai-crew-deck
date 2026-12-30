@@ -41,6 +41,19 @@ from typing import Any
 
 import httpx
 
+
+def _configure_stdio_utf8() -> None:
+    """Ensure Unicode CLI output (•, —, ↑, ↓, ✓) never crashes Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_configure_stdio_utf8()
+
 DEFAULT_API_URL = (os.getenv("AICREWDECK_API_URL") or os.getenv("TASKBOARD_API_URL") or "http://127.0.0.1:8000").rstrip("/")
 DEFAULT_CMD = (os.getenv("AICREWDECK_AGENT_CMD") or os.getenv("TASKBOARD_AGENT_CMD") or "").strip()
 ACTIONABLE_KINDS = {"delegate", "answer", "review_feedback"}
