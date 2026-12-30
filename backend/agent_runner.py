@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import math
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -910,7 +911,36 @@ def invoke_worker_cli(
                     pass
 
             assert proc.stdout is not None
-            for line in proc.stdout:
+            out_q: queue.Queue[str | None] = queue.Queue()
+
+            def _drain_stdout(pipe: Any) -> None:
+                try:
+                    for raw_line in pipe:
+                        out_q.put(raw_line)
+                except Exception:
+                    pass
+                finally:
+                    out_q.put(None)
+
+            reader_t = threading.Thread(target=_drain_stdout, args=(proc.stdout,), daemon=True)
+            reader_t.start()
+
+            eof = False
+            post_exit_deadline: float | None = None
+            while not eof:
+                try:
+                    line = out_q.get(timeout=0.25)
+                except queue.Empty:
+                    if timed_out_flag.is_set() or proc.poll() is not None:
+                        if post_exit_deadline is None:
+                            post_exit_deadline = time.monotonic() + 2.0
+                        elif time.monotonic() >= post_exit_deadline:
+                            # Detached child (e.g. Gradle/ADB daemon) kept stdout handle open.
+                            break
+                    continue
+                if line is None:
+                    eof = True
+                    break
                 print(line, end="", flush=True)
                 recent_lines.append(line.rstrip("\r\n"))
                 if streamer is not None:
@@ -918,7 +948,11 @@ def invoke_worker_cli(
                 if _console_streamer is not None:
                     _console_streamer.push(line)
 
-            rc = proc.wait()
+            try:
+                rc = proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                _kill_proc_tree(proc)
+                rc = proc.poll() if proc.poll() is not None else 124
         finally:
             if timer is not None:
                 timer.cancel()
