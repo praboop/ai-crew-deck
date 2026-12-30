@@ -41,7 +41,10 @@ Running multiple AI agents by hand quickly breaks down in practice:
 - **Board & Per-Agent Pause / Resume** — Pause the entire board or just one agent (workers finish their current task then hold and resync on resume; paused supervisors stop dispatching new tasks while workers continue). → [AGENTS.md §8](AGENTS.md#8-graceful-pause--resume-board--per-agent)
 - **Quota Resilience & Recovery** — Detect quota exhaustion, keep alerts deduplicated to one message per outage, require a supervisor action ack, respect exact retry timestamps, and probe lightly with `ping → pong` until healthy (or let you resume/reassign in one click). → [AGENTS.md §9](AGENTS.md#9-quota-exhaustion-deduplicated-alerts--ping--pong-probe-recovery)
 - **Isolated Parallel Git Worktrees** — Automatically give each task its own sibling folder and branch so multiple workers can build in parallel, then rebase, fast-forward merge, and clean up on approval (alerting the supervisor on conflicts). → [AGENTS.md §10](AGENTS.md#10-managed-per-task-git-worktrees) · [Sequence Diagram](docs/architecture.md#3-parallel-per-task-worktree--merge-sequence)
-- **Duration Badges & Flow Diagrams** — View active/total durations on every task and open an interactive sequence diagram (with PlantUML export) to inspect turn timing and bottlenecks. → [AGENTS.md §11](AGENTS.md#11-ui-visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **Master–Detail Cockpit UI & Multi-Agent Grid** — Keep active tasks pinned in a clean side-by-side workspace with completed work collapsed, switch between single focus and a responsive grid when multiple tasks run at once, and persist your view preferences locally. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **Attention Bell & Direct Messages** — Get instant badge counts, browser-tab alerts, and toast notifications whenever an agent needs you, jump straight to the message to reply, or send direct notes to any agent outside task threads. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **About & Selective Maintenance Reset** — Clear only what you choose (tasks, direct messages, agents, rules, or settings) from the `⚙` maintenance modal, with smart warnings when tasks are unfinished or milestone docs haven't been synced yet. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **Duration Badges & Flow Diagrams** — View active/total durations on every task and open an interactive sequence diagram (with PlantUML export) to inspect turn timing and bottlenecks. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **Standard MCP Integration** — Connect any MCP-compatible supervisor or worker through a single shared server exposing all board, quota, review, and worktree tools. → [AGENTS.md §12](AGENTS.md#12-mcp-server-backendmcp_serverpy)
 
 ## Quick Start
@@ -184,7 +187,8 @@ copilot mcp add ai-crew-deck `
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/board` | Full board (milestones → tasks → messages, counts, rules, settings, agents) |
+| `GET` | `/api/health` | Health check with version (`0.4.0`), license, and repository URL |
+| `GET` | `/api/board` | Full board (milestones → tasks → messages, counts, rules, settings, agents, `direct_messages`, `docs_synced`) |
 | `GET` | `/api/events` | SSE real-time stream for the UI |
 | `POST` | `/api/agents/register` | Handshake: register agent + optional profile defaults + return live rules |
 | `PUT` | `/api/agents/{name}/profile` | Override agent `model`, `tier`, `capabilities`, `notes` from UI |
@@ -221,8 +225,10 @@ copilot mcp add ai-crew-deck `
 | `POST` | `/api/tasks/{id}/complete` | Supervisor-only alias for `/approve` (`409` if worker calls it) |
 | `POST` | `/api/tasks/{id}/messages` | Post message (`delegate`, `status`, `question`, `answer`, `review_request`, `review_feedback`, `result`, `error`) |
 | `GET` | `/api/tasks/{id}/messages` | Read/long-poll task messages (`?since_id=0&wait=30&agent=`) |
-| `GET` | `/api/inbox` | Read/long-poll agent inbox (`?agent=supervisor&since_id=0&wait=60`) |
-| `POST` | `/api/board/reset` | Clear milestones, tasks, and messages (preserves custom rules) |
+| `GET` | `/api/inbox` | Read/long-poll agent inbox (`?agent=supervisor&since_id=0&wait=60`, includes unread `direct_messages`) |
+| `GET` / `POST` | `/api/messages/direct` | List or send out-of-band `human ↔ agent` direct messages |
+| `POST` | `/api/messages/direct/read` | Mark direct messages as read (`ids` or `to_agent`) |
+| `POST` | `/api/board/reset` | Selectively clear `tasks`, `direct_messages`, `agents`, `rules`, and/or `settings` |
 
 Posting `kind: "question"` auto-sets `needs_info`; `answer` returns to `in_progress`; `review_request` auto-sets `in_review`; `review_feedback` auto-sets `changes_requested`.
 

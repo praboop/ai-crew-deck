@@ -140,7 +140,7 @@ stateDiagram-v2
 | File | Responsibility |
 | --- | --- |
 | `backend/default_rules/*.md` | Seed/default protocol rules (`shared.md`, `supervisor.md`, `worker.md`) loaded into SQLite |
-| `backend/db.py` | SQLite WAL schema, auto-migrations, task/review/pause/quota/metrics/rules/proposal CRUD |
+| `backend/db.py` | SQLite WAL schema, auto-migrations, task/review/pause/quota/metrics/rules/proposal/`direct_messages` CRUD, selective reset |
 | `backend/events.py` | In-memory `EventHub`: SSE broadcast queues, `asyncio.Event` long-poll waiters, 200-line activity ring buffer |
 | `backend/worktrees.py` | Safe sibling git worktree harness (`create`, `list`, `sync`, `merge --ff-only`, `remove`) |
 | `backend/main.py` | FastAPI REST API, SSE stream, SPA serving (`frontend/dist`), automatic claim/approve worktree orchestration |
@@ -148,5 +148,5 @@ stateDiagram-v2
 | `backend/agent_runner.py` | Zero-idle long-poll CLI runner: live output streaming, SHA-256 checkpoints, pause/resume resync, quota probe, worktree `cwd` |
 | `backend/demo_agents.py` | End-to-end sample workflow script (`supervisor` + `worker-1/2/3`) |
 | `frontend/src/api.js` | Fetch wrappers + SSE subscription helper |
-| `frontend/src/App.jsx` | Milestones/tasks UI, Agents strip (live dots, pause, quota), Profile/Rules/Proposals/Metrics/Worktrees modals, SVG `Flow` diagram |
-| `frontend/src/index.css` | Dark theme layout, status/quota/worktree badges, modal/scroll styles |
+| `frontend/src/App.jsx` | Option A master–detail cockpit, responsive Grid view, crisp Agent Strip + overflow popover, `🔔` Attention & Direct Messages drawer, `⚙` About & Selective Reset modal, Rules/Proposals/Metrics/Worktrees modals, SVG `Flow` diagram |
+| `frontend/src/index.css` | Dark theme cockpit layout, responsive grid, drawer/toast/popover styles, status/quota/worktree badges, modal/scroll styles |

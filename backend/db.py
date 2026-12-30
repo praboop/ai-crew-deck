@@ -435,10 +435,20 @@ def init_db() -> None:
                 decided_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS direct_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_agent TEXT NOT NULL,
+                to_agent TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                read_at TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tasks_milestone ON tasks(milestone_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
             CREATE INDEX IF NOT EXISTS idx_messages_to_agent ON messages(to_agent, id);
             CREATE INDEX IF NOT EXISTS idx_proposals_status ON rule_proposals(status, id);
+            CREATE INDEX IF NOT EXISTS idx_direct_messages_to ON direct_messages(to_agent, read_at, id);
             """
         )
 
@@ -488,7 +498,13 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "status` ack message" not in sup_row["content"] and "Do NOT force-assign" in sup_row["content"]:
+            if sup_row and "[docs_synced]" not in sup_row["content"] and "status` ack message" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                conn.execute(
+                    "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
+                    (DEFAULT_RULES["supervisor"], next_v, now),
+                )
+            elif sup_row and "status` ack message" not in sup_row["content"] and "Do NOT force-assign" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 conn.execute(
                     "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
@@ -2626,6 +2642,21 @@ def get_board() -> dict[str, Any]:
             _hydrate_proposal(_row_to_dict(r))
             for r in conn.execute("SELECT * FROM rule_proposals ORDER BY id DESC").fetchall()
         ]
+        direct_rows = conn.execute(
+            "SELECT * FROM direct_messages ORDER BY id DESC LIMIT 100"
+        ).fetchall()
+        direct_messages = [_row_to_dict(r) for r in reversed(direct_rows)]
+
+        docs_synced = False
+        if counts["total"] > 0 and counts["done"] == counts["total"]:
+            sync_row = conn.execute(
+                """
+                SELECT 1 FROM messages
+                WHERE lower(body) LIKE '%[docs_synced]%'
+                LIMIT 1
+                """
+            ).fetchone()
+            docs_synced = sync_row is not None
 
         return {
             "milestones": milestones,
@@ -2634,19 +2665,176 @@ def get_board() -> dict[str, Any]:
             "rules": rules,
             "rules_version": rules["version"],
             "rule_proposals": proposals,
+            "direct_messages": direct_messages,
+            "docs_synced": docs_synced,
             "settings": settings,
             "agents": agents,
         }
 
 
-def reset_board() -> None:
-    """Clear milestones, tasks, and messages while preserving customized protocol rules."""
+def add_direct_message(from_agent: str, to_agent: str, body: str) -> dict[str, Any]:
+    clean_from = from_agent.strip()
+    clean_to = to_agent.strip()
+    clean_body = body.strip()
+    if not clean_from or not clean_to or not clean_body:
+        raise ValueError("from_agent, to_agent, and body are required.")
+    now = utc_now()
     with get_conn() as conn:
-        conn.executescript(
+        cur = conn.execute(
             """
-            DELETE FROM messages;
-            DELETE FROM tasks;
-            DELETE FROM milestones;
-            DELETE FROM sqlite_sequence WHERE name IN ('messages', 'tasks', 'milestones');
-            """
+            INSERT INTO direct_messages (from_agent, to_agent, body, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (clean_from, clean_to, clean_body, now),
         )
+        row = conn.execute("SELECT * FROM direct_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+        assert row is not None
+        return _row_to_dict(row)
+
+
+def list_direct_messages(
+    *,
+    to_agent: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    clamped = max(1, min(limit, 500))
+    with get_conn() as conn:
+        if to_agent and to_agent.strip():
+            rows = conn.execute(
+                """
+                SELECT * FROM direct_messages
+                WHERE to_agent = ? OR from_agent = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (to_agent.strip(), to_agent.strip(), clamped),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM direct_messages ORDER BY id DESC LIMIT ?",
+                (clamped,),
+            ).fetchall()
+        return [_row_to_dict(r) for r in reversed(rows)]
+
+
+def pop_unread_direct_messages(agent: str) -> list[dict[str, Any]]:
+    """Fetch unread direct messages addressed to `agent` (or 'any') and mark them read."""
+    clean = agent.strip()
+    if not clean:
+        return []
+    now = utc_now()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM direct_messages
+            WHERE (to_agent = ? OR to_agent = 'any') AND read_at IS NULL
+            ORDER BY id ASC
+            """,
+            (clean,),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE direct_messages SET read_at = ? WHERE id IN ({placeholders})",
+            [now, *ids],
+        )
+        return [_row_to_dict(r) | {"read_at": now} for r in rows]
+
+
+def peek_unread_direct_count(agent: str) -> int:
+    clean = agent.strip()
+    if not clean:
+        return 0
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM direct_messages WHERE (to_agent = ? OR to_agent = 'any') AND read_at IS NULL",
+            (clean,),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+
+def mark_direct_messages_read(ids: list[int] | None = None, to_agent: str | None = None) -> int:
+    now = utc_now()
+    with get_conn() as conn:
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            cur = conn.execute(
+                f"UPDATE direct_messages SET read_at = ? WHERE id IN ({placeholders}) AND read_at IS NULL",
+                [now, *ids],
+            )
+            return cur.rowcount
+        if to_agent and to_agent.strip():
+            cur = conn.execute(
+                "UPDATE direct_messages SET read_at = ? WHERE to_agent = ? AND read_at IS NULL",
+                (now, to_agent.strip()),
+            )
+            return cur.rowcount
+        return 0
+
+
+def reset_board(
+    *,
+    tasks: bool = True,
+    agents: bool = False,
+    rules: bool = False,
+    settings: bool = False,
+    direct_messages: bool = False,
+) -> dict[str, Any]:
+    """Selectively clear board data. Defaults to tasks/milestones/messages only."""
+    now = utc_now()
+    cleared: list[str] = []
+    with get_conn() as conn:
+        if tasks:
+            conn.executescript(
+                """
+                DELETE FROM messages;
+                DELETE FROM tasks;
+                DELETE FROM milestones;
+                DELETE FROM sqlite_sequence WHERE name IN ('messages', 'tasks', 'milestones');
+                """
+            )
+            cleared.append("tasks")
+        if direct_messages:
+            conn.executescript(
+                """
+                DELETE FROM direct_messages;
+                DELETE FROM sqlite_sequence WHERE name = 'direct_messages';
+                """
+            )
+            cleared.append("direct_messages")
+        if agents:
+            conn.execute("DELETE FROM agents;")
+            cleared.append("agents")
+        if rules:
+            next_version = _current_rules_version(conn) + 1
+            for scope, content in DEFAULT_RULES.items():
+                conn.execute(
+                    """
+                    INSERT INTO protocol_rules (scope, content, version, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(scope) DO UPDATE SET
+                        content = excluded.content,
+                        version = excluded.version,
+                        updated_at = excluded.updated_at
+                    """,
+                    (scope, content, next_version, now),
+                )
+            conn.executescript(
+                """
+                DELETE FROM rule_proposals;
+                DELETE FROM sqlite_sequence WHERE name = 'rule_proposals';
+                """
+            )
+            cleared.append("rules")
+        if settings:
+            conn.execute(
+                "UPDATE settings SET value = ?, updated_at = ? WHERE key = 'max_review_rounds'",
+                (str(DEFAULT_MAX_REVIEW_ROUNDS), now),
+            )
+            conn.execute(
+                "UPDATE settings SET value = '0', updated_at = ? WHERE key = 'board_paused'",
+                (now,),
+            )
+            cleared.append("settings")
+        return {"ok": True, "cleared": cleared}

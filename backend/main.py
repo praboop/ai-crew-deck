@@ -53,7 +53,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="AICrewDeck API",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -252,6 +252,25 @@ class SettingsUpdateRequest(BaseModel):
     board_paused: bool | None = None
 
 
+class BoardResetRequest(BaseModel):
+    tasks: bool = True
+    direct_messages: bool = False
+    agents: bool = False
+    rules: bool = False
+    settings: bool = False
+
+
+class DirectMessageCreateRequest(BaseModel):
+    from_agent: str = "human"
+    to_agent: str = Field(..., min_length=1)
+    body: str = Field(..., min_length=1)
+
+
+class DirectMessageReadRequest(BaseModel):
+    ids: list[int] | None = None
+    to_agent: str | None = None
+
+
 async def _wait_with_disconnect(
     request: Request,
     waiter: asyncio.Event,
@@ -285,7 +304,13 @@ def _attach_review_meta(payload: dict[str, Any], task: dict[str, Any]) -> dict[s
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "rules_version": db.get_rules_version()}
+    return {
+        "ok": True,
+        "version": "0.4.0",
+        "rules_version": db.get_rules_version(),
+        "license": "MIT",
+        "repo_url": "https://github.com/praboop/ai-crew-deck",
+    }
 
 
 @app.get("/api/board")
@@ -294,12 +319,46 @@ def get_board():
 
 
 @app.post("/api/board/reset")
-def reset_board():
-    db.reset_board()
-    hub.clear_all_activity()
-    hub.broadcast("board_reset", {})
+def reset_board(payload: BoardResetRequest | None = None):
+    req = payload or BoardResetRequest()
+    result = db.reset_board(
+        tasks=req.tasks,
+        direct_messages=req.direct_messages,
+        agents=req.agents,
+        rules=req.rules,
+        settings=req.settings,
+    )
+    if req.tasks:
+        hub.clear_all_activity()
+    hub.broadcast("board_reset", {"cleared": result["cleared"]})
     hub.notify_all()
-    return {"ok": True}
+    return result
+
+
+@app.get("/api/messages/direct")
+def list_direct_messages(
+    to_agent: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+):
+    return {"messages": db.list_direct_messages(to_agent=to_agent, limit=limit)}
+
+
+@app.post("/api/messages/direct", status_code=201)
+def create_direct_message(payload: DirectMessageCreateRequest):
+    try:
+        msg = db.add_direct_message(payload.from_agent, payload.to_agent, payload.body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.broadcast("direct_message_created", {"message": msg})
+    hub.notify_message(msg["to_agent"], 0)
+    return {"message": msg}
+
+
+@app.post("/api/messages/direct/read")
+def mark_direct_messages_read(payload: DirectMessageReadRequest):
+    count = db.mark_direct_messages_read(ids=payload.ids, to_agent=payload.to_agent)
+    hub.broadcast("direct_messages_read", {"ids": payload.ids, "to_agent": payload.to_agent, "count": count})
+    return {"ok": True, "updated": count}
 
 
 # ---------- Handshake Rules & Agents ----------
@@ -1308,16 +1367,26 @@ async def get_inbox(
     # Capture waiter BEFORE querying SQLite so zero wakeups are lost between check & sleep.
     waiter = hub.agent_waiter(clean_agent) if wait > 0 else None
     messages, last_id = db.get_inbox(clean_agent, since_id=since_id, task_id=task_id)
+    # Do not inspect/consume direct messages on high-sentinel pause-wakeup polls.
+    is_pause_sentinel = since_id >= 2_000_000_000
+    direct_unread = 0 if (task_id is not None or is_pause_sentinel) else db.peek_unread_direct_count(clean_agent)
     _, outdated, _ = db.peek_rules_update(clean_agent)
 
-    if not messages and not outdated and waiter is not None:
+    if not messages and direct_unread == 0 and not outdated and waiter is not None:
         await _wait_with_disconnect(request, waiter, wait)
         messages, last_id = db.get_inbox(clean_agent, since_id=since_id, task_id=task_id)
 
-    return _attach_rules_status(
-        {"agent": clean_agent, "messages": messages, "last_id": last_id},
-        clean_agent,
-    )
+    direct_msgs = [] if (task_id is not None or is_pause_sentinel) else db.pop_unread_direct_messages(clean_agent)
+    if direct_msgs:
+        hub.broadcast(
+            "direct_messages_read",
+            {"ids": [m["id"] for m in direct_msgs], "to_agent": clean_agent, "count": len(direct_msgs)},
+        )
+
+    out_payload: dict[str, Any] = {"agent": clean_agent, "messages": messages, "last_id": last_id}
+    if direct_msgs:
+        out_payload["direct_messages"] = direct_msgs
+    return _attach_rules_status(out_payload, clean_agent)
 
 
 # ---------- Optional static frontend hosting when built ----------

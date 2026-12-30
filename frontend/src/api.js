@@ -149,9 +149,36 @@ export async function resumeTask(taskId, payload) {
   return res.json();
 }
 
-export async function resetBoard() {
-  const res = await fetch("/api/board/reset", { method: "POST" });
+export async function resetBoard(payload = { tasks: true }) {
+  const res = await fetch("/api/board/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
   if (!res.ok) throw new Error(`Failed to reset board (${res.status})`);
+  return res.json();
+}
+
+export async function sendDirectMessage(payload) {
+  const res = await fetch("/api/messages/direct", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to send direct message (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function markDirectMessagesRead(payload) {
+  const res = await fetch("/api/messages/direct/read", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Failed to mark messages read (${res.status})`);
   return res.json();
 }
 
@@ -226,6 +253,8 @@ export function subscribeEvents(handlers, onStatusChange) {
     "task_updated",
     "task_activity",
     "message_created",
+    "direct_message_created",
+    "direct_messages_read",
     "board_reset",
     "rules_updated",
     "proposal_created",

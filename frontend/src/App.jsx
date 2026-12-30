@@ -8,6 +8,7 @@ import {
   fetchBoard,
   fetchMetrics,
   fetchWorktrees,
+  markDirectMessagesRead,
   postMessage,
   rejectRuleProposal,
   resetBoard,
@@ -17,11 +18,33 @@ import {
   saveAgentProfile,
   saveRule,
   saveSettings,
+  sendDirectMessage,
   setAgentPaused,
   subscribeEvents,
   updateAgentQuota,
   updateMilestoneWorktree,
 } from "./api.js";
+
+const APP_VERSION = "0.4.0";
+const REPO_URL = "https://github.com/praboop/ai-crew-deck";
+const STORAGE_KEY = "aicrewdeck_ui_prefs_v1";
+const MAX_INLINE_AGENTS = 5;
+
+function loadUiPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveUiPrefs(next) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
 
 const STATUS_LABEL = {
   backlog: "Backlog",
@@ -750,20 +773,26 @@ function upsertTaskInBoard(prevBoard, task, milestone, message) {
   return { board: computed, statusChanged };
 }
 
-function ReplyBar({ task, onSend }) {
+function ReplyBar({ task, onSend, inputRef, kindOverride }) {
   const getDefaultKind = (status) => {
     if (status === "needs_info") return "answer";
     if (status === "in_review") return "review_feedback";
     return "status";
   };
   const defaultTo = task.assigned_agent || task.source_agent || "supervisor";
-  const [kind, setKind] = useState(() => getDefaultKind(task.status));
+  const [kind, setKind] = useState(() => kindOverride?.kind || getDefaultKind(task.status));
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
     setKind(getDefaultKind(task.status));
-  }, [task.status]);
+  }, [task.id, task.status]);
+
+  useEffect(() => {
+    if (kindOverride?.kind) {
+      setKind(kindOverride.kind);
+    }
+  }, [kindOverride?.token]);
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -795,6 +824,7 @@ function ReplyBar({ task, onSend }) {
         <option value="result">approve (done)</option>
       </select>
       <input
+        ref={inputRef}
         type="text"
         value={body}
         onChange={(e) => setBody(e.target.value)}
@@ -2234,36 +2264,780 @@ function NewTaskModal({ onClose, onCreated }) {
   );
 }
 
+function sortAgentsByStatus(agents, nowMs) {
+  const rank = (a) => {
+    const p = getAgentPresence(a, nowMs).status;
+    if (p === "online" && !a.paused && a.quota_status !== "exhausted") return 0;
+    if (p === "online") return 1;
+    if (a.paused || a.quota_status === "exhausted") return 2;
+    if (p === "idle") return 3;
+    return 4;
+  };
+  return [...agents].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+}
+
+function AgentStrip({
+  agents,
+  nowMs,
+  togglingAgentPause,
+  onEditAgent,
+  onTogglePause,
+  onMessageAgent,
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [open]);
+
+  if (!agents.length) return null;
+  const sorted = sortAgentsByStatus(agents, nowMs);
+  const visible = sorted.slice(0, MAX_INLINE_AGENTS);
+  const overflowCount = Math.max(0, sorted.length - MAX_INLINE_AGENTS);
+
+  const grouped = {
+    online: sorted.filter((a) => getAgentPresence(a, nowMs).status === "online" && !a.paused && a.quota_status !== "exhausted"),
+    attention: sorted.filter((a) => a.paused || a.quota_status === "exhausted"),
+    offline: sorted.filter((a) => getAgentPresence(a, nowMs).status !== "online" && !a.paused && a.quota_status !== "exhausted"),
+  };
+
+  const renderPopoverRow = (a) => {
+    const presence = getAgentPresence(a, nowMs);
+    const qStatus = a.quota_status || "ok";
+    return (
+      <div key={a.name} className="agent-popover-row">
+        <button
+          type="button"
+          className="agent-popover-main"
+          onClick={() => {
+            setOpen(false);
+            onEditAgent(a);
+          }}
+        >
+          <span className={`agent-presence-dot ${presence.status}`} title={presence.label} />
+          <div className="agent-popover-meta">
+            <strong>{a.name}</strong>
+            <span>
+              {a.role}
+              {a.model ? ` · ${a.model}` : ""}
+              {a.tier ? ` · ${a.tier}` : ""}
+              {` · v${a.rules_version_seen}`}
+              {qStatus !== "ok" ? ` · ${qStatus}` : ""}
+            </span>
+          </div>
+        </button>
+        <div className="agent-popover-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ padding: "3px 6px", fontSize: 11 }}
+            title={`Send direct message to ${a.name}`}
+            onClick={() => {
+              setOpen(false);
+              onMessageAgent(a.name);
+            }}
+          >
+            💬
+          </button>
+          <button
+            type="button"
+            className={`icon-btn ${a.paused ? "has-alert" : ""}`}
+            style={{ padding: "3px 6px", fontSize: 11 }}
+            disabled={!!togglingAgentPause[a.name]}
+            title={a.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
+            onClick={() => onTogglePause(a)}
+          >
+            {a.paused ? "▶" : "⏸"}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="cockpit-agents-bar">
+      <span className="agents-strip-label">Agents</span>
+      {visible.map((a) => {
+        const presence = getAgentPresence(a, nowMs);
+        const qStatus = a.quota_status || "ok";
+        const untilShort = formatUntilShort(a.unavailable_until, nowMs);
+        const tooltip = `${presence.label} · ${a.role}${a.model ? ` · ${a.model}` : ""}${a.tier ? ` (${a.tier})` : ""} · rules v${a.rules_version_seen}${a.rules_up_to_date ? " ✓" : " (update pending)"} · quota: ${qStatus}${a.quota_pct != null ? ` ${a.quota_pct}%` : ""}${untilShort ? ` until ${untilShort}` : ""}${a.paused ? " · paused" : ""}${a.profile_overridden ? " · custom override" : ""}\nClick to edit profile & quota`;
+        return (
+          <div key={a.name} className="agent-chip-group">
+            <button
+              type="button"
+              className={`agent-chip agent-chip-btn agent-chip-crisp role-${a.role} ${a.paused ? "paused" : ""} ${qStatus === "exhausted" ? "exhausted" : qStatus === "low" ? "quota-low" : ""} ${presence.status === "offline" ? "offline" : ""}`}
+              title={tooltip}
+              onClick={() => onEditAgent(a)}
+            >
+              <span className={`agent-presence-dot ${presence.status}`} aria-label={presence.label} />
+              <span className="agent-name">{a.name}</span>
+              {a.paused && <span className="agent-chip-flag paused">paused</span>}
+              {qStatus !== "ok" && <span className={`agent-chip-flag ${qStatus}`}>{qStatus}</span>}
+              {!a.rules_up_to_date && <span className="agent-sync stale" title="Rules update pending">↻</span>}
+            </button>
+            <button
+              type="button"
+              className={`agent-pause-btn ${a.paused ? "paused" : ""}`}
+              disabled={!!togglingAgentPause[a.name]}
+              onClick={() => onTogglePause(a)}
+              title={
+                a.paused
+                  ? `Resume ${a.name}`
+                  : a.role === "supervisor"
+                    ? `Pause ${a.name} (stops new activations & takeovers)`
+                    : `Pause ${a.name} after current task finishes`
+              }
+              aria-label={a.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
+            >
+              {a.paused ? "▶" : "⏸"}
+            </button>
+          </div>
+        );
+      })}
+
+      {overflowCount > 0 && (
+        <div className="agent-overflow-wrap" ref={wrapRef}>
+          <button type="button" className="btn" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={() => setOpen((v) => !v)}>
+            +{overflowCount} agents ▾
+          </button>
+          {open && (
+            <div className="agent-popover">
+              {grouped.online.length > 0 && (
+                <>
+                  <div className="popover-group-label">Online ({grouped.online.length})</div>
+                  {grouped.online.map(renderPopoverRow)}
+                </>
+              )}
+              {grouped.attention.length > 0 && (
+                <>
+                  <div className="popover-group-label">Paused / Exhausted ({grouped.attention.length})</div>
+                  {grouped.attention.map(renderPopoverRow)}
+                </>
+              )}
+              {grouped.offline.length > 0 && (
+                <>
+                  <div className="popover-group-label">Offline / Idle ({grouped.offline.length})</div>
+                  {grouped.offline.map(renderPopoverRow)}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TaskDetailPane({
+  task,
+  agents,
+  nowMs,
+  activityLines,
+  onHydrateActivity,
+  onSendMessage,
+  onActivate,
+  onResumeTask,
+  onOpenFlow,
+  highlightMsgId,
+  focusReplyToken,
+  isGrid = false,
+  onFocusSingle,
+}) {
+  const messages = task.messages || [];
+  const scrollRef = useRef(null);
+  const replyInputRef = useRef(null);
+  const msgRefs = useRef({});
+  const [descOpen, setDescOpen] = useState(() => task.status === "backlog" || task.status === "todo" || messages.length === 0);
+  const [resumeTarget, setResumeTarget] = useState(task.assigned_agent || "");
+  const [resuming, setResuming] = useState(false);
+
+  useEffect(() => {
+    setDescOpen(task.status === "backlog" || task.status === "todo" || messages.length === 0);
+    setResumeTarget(task.assigned_agent || "");
+  }, [task.id]);
+
+  useEffect(() => {
+    onHydrateActivity(task.id);
+  }, [task.id, onHydrateActivity]);
+
+  useEffect(() => {
+    if (highlightMsgId && msgRefs.current[highlightMsgId]) {
+      msgRefs.current[highlightMsgId].scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlightMsgId, task.id, messages.length]);
+
+  useEffect(() => {
+    if (focusReplyToken && replyInputRef.current) {
+      replyInputRef.current.focus();
+    }
+  }, [focusReplyToken]);
+
+  const durationInfo = getTaskDurationInfo(task, nowMs);
+  const supStale = isSupervisorStale(task, agents, nowMs);
+  const cp = task.checkpoint;
+  const tags = task.capability_tags || [];
+  const assigneeOptions = useMemo(() => {
+    const names = new Set();
+    for (const a of agents || []) if (a.name) names.add(a.name);
+    if (task.assigned_agent) names.add(task.assigned_agent);
+    if (task.source_agent) names.add(task.source_agent);
+    return [...names];
+  }, [agents, task.assigned_agent, task.source_agent]);
+
+  async function handleResumeClick() {
+    if (resuming) return;
+    setResuming(true);
+    try {
+      await onResumeTask(task, resumeTarget || undefined);
+    } finally {
+      setResuming(false);
+    }
+  }
+
+  return (
+    <div className={isGrid ? "grid-task-card" : "detail-pane"}>
+      <div className="detail-header">
+        <div className="detail-title-group">
+          <span className="task-num">{task.task_number}</span>
+          <h2 className="detail-title" title={task.title}>{task.title}</h2>
+        </div>
+        <div className="detail-meta-pills">
+          {task.worktree_branch && (
+            <span
+              className={`wt-badge ${task.worktree_status || "active"}`}
+              title={`Branch: ${task.worktree_branch}${task.worktree_path ? `\nPath: ${task.worktree_path}` : ""}`}
+            >
+              ⎇ {task.worktree_branch}
+            </span>
+          )}
+          {supStale && (
+            <span className="stale-supervisor-pill" title={`Last heartbeat from ${task.source_agent} > 10m ago`}>
+              No sup &gt; 10m
+            </span>
+          )}
+          {(task.review_rounds || 0) > 0 && (
+            <span className={`rev-pill ${task.review_rounds_remaining === 0 ? "limit" : task.review_rounds_remaining === 1 ? "warn" : ""}`}>
+              rev {task.review_rounds}/{task.max_review_rounds || 5}
+            </span>
+          )}
+          {durationInfo && (
+            <span className={`duration-pill ${durationInfo.active ? "active" : ""}`}>
+              {durationInfo.active ? "⏱ " : ""}{durationInfo.label}
+            </span>
+          )}
+          <span className={`status-pill ${task.status}`}>
+            {ACTIVE_STATUSES.has(task.status) && <span className="dot pulse" />}
+            {task.status === "done" && "✓ "}
+            {STATUS_LABEL[task.status] || task.status}
+          </span>
+          {messages.length > 0 && (
+            <button type="button" className="flow-btn" style={{ marginRight: 0 }} onClick={() => onOpenFlow(task.id)}>
+              Flow
+            </button>
+          )}
+          {isGrid && onFocusSingle && (
+            <button type="button" className="icon-btn" style={{ padding: "2px 7px", fontSize: 12 }} title="Focus in single view" onClick={() => onFocusSingle(task.id)}>
+              ⤢
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="detail-scroll" ref={scrollRef}>
+        {tags.length > 0 && (
+          <div className="cap-chips" style={{ marginBottom: 0 }}>
+            {tags.map((tag) => (
+              <span key={tag} className="cap-chip">{tag}</span>
+            ))}
+          </div>
+        )}
+
+        {task.status === "backlog" && (
+          <div className="activate-row" style={{ marginBottom: 0 }}>
+            <span>Queued in backlog — workers ignore this until activated.</span>
+            <button type="button" className="btn btn-primary" onClick={() => onActivate(task)}>
+              Activate → Todo
+            </button>
+          </div>
+        )}
+
+        {task.status === "on_hold" && (
+          <div className="resume-row" style={{ marginBottom: 0 }}>
+            <span>
+              <strong>On hold</strong>
+              {cp?.unavailable_until && formatUntilShort(cp.unavailable_until, nowMs)
+                ? ` (cooldown until ${formatUntilShort(cp.unavailable_until, nowMs)})`
+                : ""}
+              {" — "}resume or reassign.
+            </span>
+            <div className="resume-controls">
+              <select value={resumeTarget} onChange={(e) => setResumeTarget(e.target.value)} aria-label="Target agent for resume">
+                {assigneeOptions.map((name) => (
+                  <option key={name} value={name}>{name}</option>
+                ))}
+              </select>
+              <button type="button" className="btn btn-primary" disabled={resuming} onClick={handleResumeClick}>
+                {resuming ? "Resuming..." : "Resume Now"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {cp && (
+          <div className="checkpoint-box" style={{ marginBottom: 0 }}>
+            <div className="checkpoint-head">
+              <span>Saved Checkpoint</span>
+              <span className="checkpoint-reason">
+                {cp.reason || "paused"} · {cp.updated_by} · {formatTime(cp.updated_at)}
+              </span>
+            </div>
+            {cp.summary && <p className="checkpoint-summary">{cp.summary}</p>}
+            {cp.files_modified?.length > 0 && (
+              <div className="file-chips">
+                {cp.files_modified.map((f) => (
+                  <span key={f} className="file-chip">{f}</span>
+                ))}
+              </div>
+            )}
+            {cp.diff_stat && <pre className="diff-stat">{cp.diff_stat}</pre>}
+          </div>
+        )}
+
+        {(task.description || task.worktree_path) && (
+          <div>
+            <button type="button" className="detail-collapsible-btn" onClick={() => setDescOpen((v) => !v)}>
+              <span>{descOpen ? "▾" : "▸"} Task Description {task.worktree_path ? "& Worktree" : ""}</span>
+              <span className="msg-time">{task.source_agent} → {task.assigned_agent || "unassigned"}</span>
+            </button>
+            {descOpen && (
+              <div style={{ marginTop: 6 }}>
+                {task.worktree_branch && (
+                  <div className="wt-info-box">
+                    <span><strong>branch:</strong> {task.worktree_branch}</span>
+                    <span><strong>status:</strong> {task.worktree_status || "active"}</span>
+                    {task.base_commit && <span><strong>base:</strong> {task.base_commit.slice(0, 7)}</span>}
+                    {task.head_commit && <span><strong>head:</strong> {task.head_commit.slice(0, 7)}</span>}
+                    {task.worktree_path && <span style={{ width: "100%" }}><strong>path:</strong> {task.worktree_path}</span>}
+                  </div>
+                )}
+                {task.description && <p className="task-desc" style={{ marginBottom: 0 }}>{task.description}</p>}
+              </div>
+            )}
+          </div>
+        )}
+
+        <LiveOutputPanel
+          taskId={task.id}
+          lines={activityLines || []}
+          defaultOpen={task.status === "in_progress"}
+        />
+
+        <div className="message-list">
+          {messages.length === 0 ? (
+            <p className="rules-subtitle" style={{ margin: "4px 2px" }}>No messages yet.</p>
+          ) : (
+            messages.map((m) => (
+              <div
+                key={m.id}
+                ref={(el) => {
+                  if (el) msgRefs.current[m.id] = el;
+                }}
+                className={`msg kind-${m.kind} ${highlightMsgId === m.id ? "msg-highlighted" : ""}`}
+              >
+                <div className="msg-meta">
+                  <span className="msg-route">
+                    <span className={`kind-badge ${m.kind}`}>{m.kind}</span>
+                    <span>{m.from_agent}</span>
+                    <span className="msg-arrow">→</span>
+                    <span>{m.to_agent}</span>
+                  </span>
+                  <span className="msg-time">{formatTime(m.created_at)}</span>
+                </div>
+                <p className="msg-text">{m.body}</p>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      <div className="detail-reply-dock">
+        <ReplyBar
+          task={task}
+          onSend={onSendMessage}
+          inputRef={replyInputRef}
+          kindOverride={focusReplyToken ? { kind: "answer", token: focusReplyToken } : null}
+        />
+      </div>
+    </div>
+  );
+}
+
+function InboxDrawer({
+  initialTab,
+  initialRecipient,
+  attentionItems,
+  directMessages,
+  agents,
+  onClose,
+  onJumpTask,
+  onOpenProposals,
+  onSendDirect,
+  onMarkDirectRead,
+}) {
+  const [tab, setTab] = useState(initialTab || "attention");
+  const defaultTo = initialRecipient || agents.find((a) => a.role === "supervisor")?.name || agents[0]?.name || "supervisor";
+  const [toAgent, setToAgent] = useState(defaultTo);
+  const [body, setBody] = useState("");
+  const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    if (initialRecipient) {
+      setToAgent(initialRecipient);
+      setTab("direct");
+    }
+  }, [initialRecipient]);
+
+  useEffect(() => {
+    if (tab === "direct") {
+      const unreadIds = directMessages
+        .filter((m) => m.to_agent === "human" && !m.read_at)
+        .map((m) => m.id);
+      if (unreadIds.length > 0) {
+        onMarkDirectRead(unreadIds);
+      }
+    }
+  }, [tab, directMessages, onMarkDirectRead]);
+
+  const recipients = useMemo(() => {
+    const names = new Set(["supervisor"]);
+    for (const a of agents) names.add(a.name);
+    if (toAgent) names.add(toAgent);
+    return [...names];
+  }, [agents, toAgent]);
+
+  const targetAgentObj = agents.find((a) => a.name === toAgent);
+
+  async function handleSend(e) {
+    e.preventDefault();
+    const trimmed = body.trim();
+    if (!trimmed || sending) return;
+    setSending(true);
+    try {
+      await onSendDirect({ from_agent: "human", to_agent: toAgent, body: trimmed });
+      setBody("");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-header">
+          <h2>Attention &amp; Direct Messages</h2>
+          <button type="button" className="btn" onClick={onClose}>Close</button>
+        </div>
+
+        <div className="drawer-tabs">
+          <button type="button" className={`rules-tab ${tab === "attention" ? "active" : ""}`} onClick={() => setTab("attention")}>
+            Attention {attentionItems.length > 0 ? `(${attentionItems.length})` : ""}
+          </button>
+          <button type="button" className={`rules-tab ${tab === "direct" ? "active" : ""}`} onClick={() => setTab("direct")}>
+            Direct Messages
+          </button>
+        </div>
+
+        {tab === "attention" ? (
+          <div className="drawer-body">
+            {attentionItems.length === 0 ? (
+              <p className="rules-subtitle" style={{ margin: "12px 0" }}>
+                All clear — nothing currently requires human intervention.
+              </p>
+            ) : (
+              attentionItems.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={`attn-item ${item.cls || ""}`}
+                  onClick={() => {
+                    if (item.type === "direct") {
+                      setTab("direct");
+                      return;
+                    }
+                    onClose();
+                    if (item.type === "proposal") {
+                      onOpenProposals();
+                    } else {
+                      onJumpTask(item.taskId, item.messageId);
+                    }
+                  }}
+                >
+                  <div className="attn-item-head">
+                    <strong>{item.title}</strong>
+                    <span className="msg-time">{item.timeLabel}</span>
+                  </div>
+                  <div className="attn-item-body">{item.body}</div>
+                </button>
+              ))
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="drawer-body">
+              {directMessages.length === 0 ? (
+                <p className="rules-subtitle" style={{ margin: "12px 0" }}>
+                  No direct messages yet. Send a scope change or note straight to <code>supervisor</code> without cluttering a task thread.
+                </p>
+              ) : (
+                directMessages.map((m) => (
+                  <div key={m.id} className={`msg ${m.from_agent === "human" ? "kind-answer" : "kind-question"}`}>
+                    <div className="msg-meta">
+                      <span className="msg-route">
+                        <span>{m.from_agent}</span>
+                        <span className="msg-arrow">→</span>
+                        <span>{m.to_agent}</span>
+                      </span>
+                      <span className="msg-time">
+                        {formatTime(m.created_at)}
+                        {m.read_at ? " · read" : ""}
+                      </span>
+                    </div>
+                    <p className="msg-text">{m.body}</p>
+                  </div>
+                ))
+              )}
+            </div>
+            <form className="dm-compose" onSubmit={handleSend}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <label style={{ fontSize: 12, color: "var(--text-muted)" }}>To</label>
+                <select
+                  value={toAgent}
+                  onChange={(e) => setToAgent(e.target.value)}
+                  className="rail-select"
+                >
+                  {recipients.map((name) => (
+                    <option key={name} value={name}>{name}</option>
+                  ))}
+                </select>
+              </div>
+              {targetAgentObj?.role === "worker" && (
+                <span className="settings-hint">
+                  Tip: conversational MCP agents receive direct notes immediately; CLI runners deliver them on the next wake.
+                </span>
+              )}
+              <textarea
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                placeholder={`Write a direct note to ${toAgent} (e.g. milestone scope change)...`}
+              />
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button type="submit" className="btn btn-primary" disabled={sending || !body.trim()}>
+                  {sending ? "Sending..." : "Send Direct Message"}
+                </button>
+              </div>
+            </form>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MaintenanceModal({ board, agents, rules, proposals, docsSynced, onClose, onResetDone }) {
+  const [opts, setOpts] = useState({
+    tasks: true,
+    direct_messages: false,
+    agents: false,
+    rules: false,
+    settings: false,
+  });
+  const [ack, setAck] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const counts = board.counts || EMPTY_COUNTS;
+  const unfinished = counts.total - (counts.done || 0);
+  const anySelected = Object.values(opts).some(Boolean);
+
+  async function handleClear() {
+    if (!anySelected || !ack || busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await resetBoard(opts);
+      setAck(false);
+      setNotice(`Cleared: ${(res.cleared || []).join(", ")}`);
+      onResetDone(res.cleared || []);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>About &amp; Maintenance</h2>
+          <span className="milestone-badge">v{APP_VERSION}</span>
+        </div>
+
+        <div className="about-grid">
+          <span className="about-key">Project</span>
+          <span><strong>AICrewDeck</strong> — One deck to coordinate a crew of AI agents</span>
+          <span className="about-key">License</span>
+          <span>MIT License</span>
+          <span className="about-key">Repository</span>
+          <span>
+            <a className="about-link" href={REPO_URL} target="_blank" rel="noreferrer">
+              {REPO_URL}
+            </a>
+          </span>
+          <span className="about-key">Live State</span>
+          <span style={{ fontFamily: "var(--mono)", fontSize: 12 }}>
+            {board.milestones.length} milestone(s) · {counts.total} task(s) ({counts.done} done) · {agents.length} agent(s) · rules v{rules?.version || 1} · {proposals.length} proposal(s)
+          </span>
+        </div>
+
+        <div className="quota-section">
+          <div className="quota-section-head">
+            <span>Data &amp; Selective Reset</span>
+            <span className="msg-time">Irreversible</span>
+          </div>
+
+          {error && <div className="error-banner">{error}</div>}
+          {notice && <p className="rules-status" style={{ margin: "0 0 8px" }}>{notice}</p>}
+
+          <div className="reset-checks">
+            <label className="reset-check">
+              <input type="checkbox" checked={opts.tasks} onChange={(e) => setOpts({ ...opts, tasks: e.target.checked })} />
+              <span><strong>Milestones, tasks &amp; messages</strong> (clears task history and threads)</span>
+            </label>
+            <label className="reset-check">
+              <input type="checkbox" checked={opts.direct_messages} onChange={(e) => setOpts({ ...opts, direct_messages: e.target.checked })} />
+              <span><strong>Direct messages</strong> (clears human ↔ agent notes)</span>
+            </label>
+            <label className="reset-check">
+              <input type="checkbox" checked={opts.agents} onChange={(e) => setOpts({ ...opts, agents: e.target.checked })} />
+              <span><strong>Agent profiles &amp; registrations</strong> (clears saved model/tier overrides &amp; quota states)</span>
+            </label>
+            <label className="reset-check">
+              <input type="checkbox" checked={opts.rules} onChange={(e) => setOpts({ ...opts, rules: e.target.checked })} />
+              <span><strong>Protocol rules &amp; proposals</strong> (resets DB rules back to <code>backend/default_rules/*.md</code>)</span>
+            </label>
+            <label className="reset-check">
+              <input type="checkbox" checked={opts.settings} onChange={(e) => setOpts({ ...opts, settings: e.target.checked })} />
+              <span><strong>Settings</strong> (resets <code>max_review_rounds</code> to 5 and unpauses board)</span>
+            </label>
+          </div>
+
+          {opts.tasks && counts.total > 0 && unfinished > 0 && (() => {
+            const parts = [];
+            if (counts.in_progress > 0) parts.push(`${counts.in_progress} running`);
+            if (counts.on_hold > 0) parts.push(`${counts.on_hold} on hold`);
+            if (counts.in_review > 0) parts.push(`${counts.in_review} in review`);
+            if (counts.changes_requested > 0) parts.push(`${counts.changes_requested} fixing`);
+            if (counts.needs_info > 0) parts.push(`${counts.needs_info} needs info`);
+            if (counts.backlog > 0) parts.push(`${counts.backlog} backlog`);
+            if (counts.todo > 0) parts.push(`${counts.todo} todo`);
+            return (
+              <div className="reset-warn">
+                ⚠ <strong>{unfinished} task(s) are not done</strong>
+                {parts.length > 0 ? ` (${parts.join(", ")})` : ""}. Ensure project documents are updated before clearing.
+              </div>
+            );
+          })()}
+
+          {opts.tasks && counts.total > 0 && unfinished === 0 && !docsSynced && (
+            <div className="reset-warn">
+              ⚠ No supervisor <code>[docs_synced]</code> confirmation was found after milestone completion. Verify project docs/handoffs are updated before clearing.
+            </div>
+          )}
+
+          <label className="reset-ack">
+            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+            <span>I confirmed project documents are up to date and understand this permanently clears the selected data.</span>
+          </label>
+
+          <div className="modal-actions">
+            <button type="button" className="btn" onClick={onClose}>Close</button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={!anySelected || !ack || busy}
+              onClick={handleClear}
+            >
+              {busy ? "Clearing..." : "Clear Selected Data"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  const initialPrefs = useMemo(() => loadUiPrefs(), []);
   const [board, setBoard] = useState({ milestones: [], counts: { ...EMPTY_COUNTS } });
   const [rules, setRules] = useState({ version: 1, scopes: {} });
   const [proposals, setProposals] = useState([]);
+  const [directMessages, setDirectMessages] = useState([]);
+  const [docsSynced, setDocsSynced] = useState(false);
   const [settings, setSettings] = useState({ max_review_rounds: 5, board_paused: false });
   const [agents, setAgents] = useState([]);
   const [activityByTask, setActivityByTask] = useState({});
   const hydratedActivityRef = useRef(new Set());
   const [conn, setConn] = useState("connecting");
-  const [filter, setFilter] = useState("all");
-  const [expandedOverrides, setExpandedOverrides] = useState({});
-  const [collapsedMilestones, setCollapsedMilestones] = useState({});
+
+  const [selectedMilestone, setSelectedMilestone] = useState(initialPrefs.selectedMilestone ?? "all");
+  const [groupMode, setGroupMode] = useState(initialPrefs.groupMode || "status"); // "status" | "milestone"
+  const [viewMode, setViewMode] = useState(initialPrefs.viewMode || "single"); // "single" | "grid"
+  const [selectedTaskId, setSelectedTaskId] = useState(initialPrefs.selectedTaskId ?? null);
+  const [completedOpen, setCompletedOpen] = useState(!!initialPrefs.completedOpen);
+  const [collapsedMsDone, setCollapsedMsDone] = useState({});
+
   const [showNewModal, setShowNewModal] = useState(false);
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [showMetricsModal, setShowMetricsModal] = useState(false);
+  const [showMaintModal, setShowMaintModal] = useState(false);
+  const [showInbox, setShowInbox] = useState(false);
+  const [inboxInitTab, setInboxInitTab] = useState("attention");
+  const [inboxRecipient, setInboxRecipient] = useState("");
   const [editingAgent, setEditingAgent] = useState(null);
   const [worktreeMilestone, setWorktreeMilestone] = useState(null);
   const [flowTaskId, setFlowTaskId] = useState(null);
+  const [highlightMsgId, setHighlightMsgId] = useState(null);
+  const [focusReplyToken, setFocusReplyToken] = useState(0);
+  const [toasts, setToasts] = useState([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [error, setError] = useState("");
-  const [confirmReset, setConfirmReset] = useState(false);
   const [togglingPause, setTogglingPause] = useState(false);
   const [togglingAgentPause, setTogglingAgentPause] = useState({});
 
-  const hasActiveTask = useMemo(
-    () =>
-      board.milestones.some((ms) =>
-        ms.tasks.some((t) => ACTIVE_STATUSES.has(t.status))
-      ),
+  useEffect(() => {
+    saveUiPrefs({ selectedMilestone, groupMode, viewMode, selectedTaskId, completedOpen });
+  }, [selectedMilestone, groupMode, viewMode, selectedTaskId, completedOpen]);
+
+  const allTasks = useMemo(
+    () => board.milestones.flatMap((ms) => ms.tasks),
     [board.milestones]
+  );
+
+  const hasActiveTask = useMemo(
+    () => allTasks.some((t) => ACTIVE_STATUSES.has(t.status)),
+    [allTasks]
   );
 
   useEffect(() => {
@@ -2274,14 +3048,13 @@ export default function App() {
     return () => clearInterval(id);
   }, [hasActiveTask, agents.length]);
 
-  const flowTask = useMemo(() => {
-    if (flowTaskId === null) return null;
-    for (const ms of board.milestones) {
-      const found = ms.tasks.find((t) => t.id === flowTaskId);
-      if (found) return found;
-    }
-    return null;
-  }, [board.milestones, flowTaskId]);
+  const pushToast = useCallback((toast) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 9000);
+  }, []);
 
   const loadBoard = useCallback(async () => {
     try {
@@ -2289,6 +3062,8 @@ export default function App() {
       setBoard({ milestones: data.milestones, counts: data.counts });
       if (data.rules) setRules(data.rules);
       if (data.rule_proposals) setProposals(data.rule_proposals);
+      if (data.direct_messages) setDirectMessages(data.direct_messages);
+      setDocsSynced(!!data.docs_synced);
       if (data.settings) setSettings(data.settings);
       if (data.agents) setAgents(data.agents);
       setError("");
@@ -2314,16 +3089,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const clearOverrideIfStatusChanged = (taskId, statusChanged) => {
-      if (!statusChanged) return;
-      setExpandedOverrides((prev) => {
-        if (!(taskId in prev)) return prev;
-        const next = { ...prev };
-        delete next[taskId];
-        return next;
-      });
-    };
-
     const unsubscribe = subscribeEvents(
       {
         connected: () => loadBoard(),
@@ -2342,11 +3107,7 @@ export default function App() {
           setBoard((prev) => upsertTaskInBoard(prev, task, milestone, message).board);
         },
         task_updated: ({ task, message }) => {
-          setBoard((prev) => {
-            const res = upsertTaskInBoard(prev, task, null, message);
-            clearOverrideIfStatusChanged(task.id, res.statusChanged);
-            return res.board;
-          });
+          setBoard((prev) => upsertTaskInBoard(prev, task, null, message).board);
         },
         task_activity: ({ task_id, lines }) => {
           if (!lines?.length) return;
@@ -2355,12 +3116,41 @@ export default function App() {
             return { ...prev, [task_id]: [...existing, ...lines].slice(-200) };
           });
         },
-        message_created: ({ task, message, status_changed }) => {
-          setBoard((prev) => {
-            const res = upsertTaskInBoard(prev, task, null, message);
-            clearOverrideIfStatusChanged(task.id, status_changed || res.statusChanged);
-            return res.board;
-          });
+        message_created: ({ task, message }) => {
+          setBoard((prev) => upsertTaskInBoard(prev, task, null, message).board);
+          if (message?.to_agent === "human" && message?.from_agent !== "human") {
+            pushToast({
+              title: `${task.task_number} needs attention`,
+              body: message.body.slice(0, 140),
+              taskId: task.id,
+              messageId: message.id,
+            });
+          }
+        },
+        direct_message_created: ({ message }) => {
+          if (!message) return;
+          setDirectMessages((prev) =>
+            prev.some((m) => m.id === message.id) ? prev : [...prev, message]
+          );
+          if (message.to_agent === "human" && message.from_agent !== "human") {
+            pushToast({
+              title: `Direct message from ${message.from_agent}`,
+              body: message.body.slice(0, 140),
+              isDirect: true,
+            });
+          }
+        },
+        direct_messages_read: ({ ids, to_agent }) => {
+          const nowIso = new Date().toISOString();
+          setDirectMessages((prev) =>
+            prev.map((m) => {
+              if (m.read_at) return m;
+              if (ids?.includes(m.id) || (to_agent && m.to_agent === to_agent)) {
+                return { ...m, read_at: nowIso };
+              }
+              return m;
+            })
+          );
         },
         rules_updated: ({ rules: nextRules, agents: nextAgents }) => {
           if (nextRules) setRules(nextRules);
@@ -2412,20 +3202,152 @@ export default function App() {
           setAgents((prev) => prev.filter((a) => a.name !== name));
         },
         board_reset: () => {
-          setBoard({ milestones: [], counts: { ...EMPTY_COUNTS } });
-          setActivityByTask({});
           hydratedActivityRef.current.clear();
-          setExpandedOverrides({});
-          setCollapsedMilestones({});
+          setActivityByTask({});
+          loadBoard();
         },
       },
       setConn
     );
     return unsubscribe;
-  }, [loadBoard]);
+  }, [loadBoard, pushToast]);
 
-  const handleToggleTask = useCallback((taskId, nextOpen) => {
-    setExpandedOverrides((prev) => ({ ...prev, [taskId]: nextOpen }));
+  // Filter tasks by selected milestone
+  const scopedMilestones = useMemo(() => {
+    if (selectedMilestone === "all") return board.milestones;
+    return board.milestones.filter((ms) => String(ms.number) === String(selectedMilestone));
+  }, [board.milestones, selectedMilestone]);
+
+  const scopedTasks = useMemo(
+    () => scopedMilestones.flatMap((ms) => ms.tasks),
+    [scopedMilestones]
+  );
+
+  const activeTasks = useMemo(() => {
+    const order = { needs_info: 0, changes_requested: 1, on_hold: 2, in_review: 3, in_progress: 4 };
+    return scopedTasks
+      .filter((t) => ACTIVE_STATUSES.has(t.status))
+      .sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.task_number.localeCompare(b.task_number, undefined, { numeric: true }));
+  }, [scopedTasks]);
+
+  const upNextTasks = useMemo(
+    () => scopedTasks.filter((t) => t.status === "todo" || t.status === "backlog"),
+    [scopedTasks]
+  );
+
+  const completedTasks = useMemo(
+    () => scopedTasks.filter((t) => t.status === "done" || t.status === "failed"),
+    [scopedTasks]
+  );
+
+  const scopedCounts = useMemo(() => {
+    const c = { ...EMPTY_COUNTS };
+    for (const t of scopedTasks) {
+      c[t.status] = (c[t.status] || 0) + 1;
+      c.total += 1;
+    }
+    return c;
+  }, [scopedTasks]);
+
+  const scopedPct = scopedCounts.total > 0 ? Math.round((scopedCounts.done / scopedCounts.total) * 100) : 0;
+
+  // Auto-select a sensible task if current selection is missing
+  useEffect(() => {
+    if (allTasks.some((t) => t.id === selectedTaskId)) return;
+    const fallback = activeTasks[0] || upNextTasks[0] || completedTasks[0] || allTasks[0] || null;
+    if (fallback) setSelectedTaskId(fallback.id);
+    else setSelectedTaskId(null);
+  }, [allTasks, selectedTaskId, activeTasks, upNextTasks, completedTasks]);
+
+  const selectedTask = useMemo(
+    () => allTasks.find((t) => t.id === selectedTaskId) || null,
+    [allTasks, selectedTaskId]
+  );
+
+  const flowTask = useMemo(
+    () => (flowTaskId === null ? null : allTasks.find((t) => t.id === flowTaskId) || null),
+    [allTasks, flowTaskId]
+  );
+
+  const pendingProposalCount = proposals.filter((p) => p.status === "pending").length;
+  const hasStaleAgent = agents.some((a) => !a.rules_up_to_date);
+
+  // Build derived Attention Inbox items
+  const attentionItems = useMemo(() => {
+    const items = [];
+    for (const t of allTasks) {
+      if (t.status === "done" || t.status === "failed") continue;
+      const msgs = t.messages || [];
+      const lastHumanIdx = [...msgs].map((m, i) => (m.to_agent === "human" && m.from_agent !== "human" ? i : -1)).filter((i) => i >= 0).pop();
+      if (lastHumanIdx !== undefined) {
+        const humanMsg = msgs[lastHumanIdx];
+        const answeredAfter = msgs.slice(lastHumanIdx + 1).some((m) => m.from_agent === "human");
+        if (!answeredAfter) {
+          items.push({
+            key: `msg-${humanMsg.id}`,
+            type: "task_msg",
+            taskId: t.id,
+            messageId: humanMsg.id,
+            title: `${t.task_number} · from ${humanMsg.from_agent}`,
+            body: humanMsg.body,
+            timeLabel: formatTime(humanMsg.created_at),
+          });
+        }
+      } else if (t.status === "on_hold") {
+        const ag = agents.find((a) => a.name === t.assigned_agent);
+        if (ag?.quota_status === "exhausted") {
+          items.push({
+            key: `quota-${t.id}`,
+            type: "task_msg",
+            cls: "kind-quota",
+            taskId: t.id,
+            messageId: msgs[msgs.length - 1]?.id || null,
+            title: `${t.task_number} · ${ag.name} exhausted`,
+            body: t.checkpoint?.summary || "Worker quota exhausted — resume or reassign.",
+            timeLabel: formatTime(t.updated_at),
+          });
+        }
+      }
+    }
+    for (const dm of directMessages) {
+      if (dm.to_agent === "human" && !dm.read_at) {
+        items.push({
+          key: `dm-${dm.id}`,
+          type: "direct",
+          title: `Direct · from ${dm.from_agent}`,
+          body: dm.body,
+          timeLabel: formatTime(dm.created_at),
+        });
+      }
+    }
+    for (const p of proposals) {
+      if (p.status === "pending") {
+        items.push({
+          key: `prop-${p.id}`,
+          type: "proposal",
+          cls: "kind-proposal",
+          title: `Rule proposal · ${p.scope} [${p.category}]`,
+          body: p.proposed_rule,
+          timeLabel: formatTime(p.created_at),
+        });
+      }
+    }
+    return items;
+  }, [allTasks, agents, directMessages, proposals]);
+
+  // Update browser tab title when attention items need human action
+  useEffect(() => {
+    document.title = attentionItems.length > 0 ? `(${attentionItems.length}) AICrewDeck` : "AICrewDeck";
+  }, [attentionItems.length]);
+
+  const handleJumpTask = useCallback((taskId, messageId = null) => {
+    setViewMode("single");
+    setSelectedTaskId(taskId);
+    if (messageId) {
+      setHighlightMsgId(messageId);
+      setFocusReplyToken((n) => n + 1);
+      setTimeout(() => setHighlightMsgId((cur) => (cur === messageId ? null : cur)), 4000);
+    }
   }, []);
 
   const handleSendMessage = useCallback(async (taskId, payload) => {
@@ -2434,6 +3356,26 @@ export default function App() {
       setError("");
     } catch (err) {
       setError(err.message);
+    }
+  }, []);
+
+  const handleSendDirect = useCallback(async (payload) => {
+    try {
+      const res = await sendDirectMessage(payload);
+      if (res.message) {
+        setDirectMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+      }
+      setError("");
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+
+  const handleMarkDirectRead = useCallback(async (ids) => {
+    try {
+      await markDirectMessagesRead({ ids });
+    } catch {
+      // Ignore read-receipt failures.
     }
   }, []);
 
@@ -2488,75 +3430,83 @@ export default function App() {
     }
   }, [togglingAgentPause]);
 
-  const handleReset = useCallback(async () => {
-    if (!confirmReset) {
-      setConfirmReset(true);
-      setTimeout(() => setConfirmReset(false), 3500);
-      return;
-    }
-    setConfirmReset(false);
-    try {
-      await resetBoard();
-    } catch (err) {
-      setError(err.message);
-    }
-  }, [confirmReset]);
-
-  const expandAll = () => {
-    const next = {};
-    for (const ms of board.milestones) {
-      for (const t of ms.tasks) next[t.id] = true;
-    }
-    setExpandedOverrides(next);
-  };
-
-  const collapseDone = () => {
-    const next = { ...expandedOverrides };
-    for (const ms of board.milestones) {
-      for (const t of ms.tasks) {
-        if (t.status === "done") next[t.id] = false;
-      }
-    }
-    setExpandedOverrides(next);
-  };
-
-  const visibleMilestones = useMemo(() => {
-    if (filter === "all") return board.milestones;
-    return board.milestones
-      .map((ms) => ({
-        ...ms,
-        tasks: ms.tasks.filter((t) => {
-          if (filter === "active") return t.status === "in_progress" || t.status === "todo";
-          return t.status === filter;
-        }),
-      }))
-      .filter((ms) => ms.tasks.length > 0);
-  }, [board.milestones, filter]);
-
-  const { counts } = board;
-  const hasStaleAgent = agents.some((a) => !a.rules_up_to_date);
-  const pendingProposalCount = proposals.filter((p) => p.status === "pending").length;
-
   const openEvidenceTask = useCallback(
     (ref) => {
       const target = String(ref).trim().toLowerCase();
-      for (const ms of board.milestones) {
-        const found = ms.tasks.find(
-          (t) => String(t.id) === target || t.task_number.toLowerCase() === target
-        );
-        if (found) {
-          setShowRulesModal(false);
-          setFlowTaskId(found.id);
-          return;
-        }
+      const found = allTasks.find((t) => String(t.id) === target || t.task_number.toLowerCase() === target);
+      if (found) {
+        setShowRulesModal(false);
+        setFlowTaskId(found.id);
       }
     },
-    [board.milestones]
+    [allTasks]
   );
 
+  const selectedMsObj = useMemo(() => {
+    if (selectedMilestone !== "all") {
+      return board.milestones.find((m) => String(m.number) === String(selectedMilestone)) || null;
+    }
+    return board.milestones[board.milestones.length - 1] || null;
+  }, [board.milestones, selectedMilestone]);
+
+  const renderRailCard = (t, compact = false) => {
+    const isSel = viewMode === "single" && t.id === selectedTaskId;
+    const dur = getTaskDurationInfo(t, nowMs);
+    if (compact) {
+      return (
+        <button
+          key={t.id}
+          type="button"
+          className={`rail-card rail-compact-row status-${t.status} ${isSel ? "selected" : ""}`}
+          onClick={() => {
+            setViewMode("single");
+            setSelectedTaskId(t.id);
+          }}
+        >
+          <span className="rail-card-id">
+            <span className={`rail-dot ${t.status}`} />
+            {t.task_number}
+          </span>
+          <span className="rail-card-title" title={t.title}>{t.title}</span>
+          <span className={`status-pill ${t.status}`} style={{ fontSize: 10, padding: "1px 6px" }}>
+            {STATUS_LABEL[t.status] || t.status}
+          </span>
+        </button>
+      );
+    }
+    return (
+      <button
+        key={t.id}
+        type="button"
+        className={`rail-card status-${t.status} ${isSel ? "selected" : ""}`}
+        onClick={() => {
+          setViewMode("single");
+          setSelectedTaskId(t.id);
+        }}
+      >
+        <div className="rail-card-top">
+          <span className="rail-card-id">
+            <span className={`rail-dot ${t.status} ${ACTIVE_STATUSES.has(t.status) ? "pulse" : ""}`} />
+            {t.task_number}
+          </span>
+          {t.worktree_branch && (
+            <span className={`wt-badge ${t.worktree_status || "active"}`} style={{ fontSize: 9.5, padding: "1px 5px" }}>
+              ⎇ {t.worktree_branch.split("/").pop()}
+            </span>
+          )}
+        </div>
+        <span className="rail-card-title" title={t.title}>{t.title}</span>
+        <div className="rail-card-sub">
+          <span>{t.assigned_agent || "unassigned"}{dur ? ` · ${dur.active ? "⏱ " : ""}${dur.label}` : ""}</span>
+          <span>{STATUS_LABEL[t.status] || t.status}</span>
+        </div>
+      </button>
+    );
+  };
+
   return (
-    <div className="app">
-      <header className="topbar">
+    <div className="app app-cockpit">
+      <header className="cockpit-topbar">
         <div className="brand">
           <img src="/logo.svg" alt="AICrewDeck" className="brand-logo" />
           <div>
@@ -2570,6 +3520,20 @@ export default function App() {
             <span className={`dot ${conn === "live" ? "pulse" : ""}`} />
             {conn === "live" ? "Live SSE" : conn === "reconnecting" ? "Reconnecting..." : "Connecting..."}
           </span>
+          <button
+            type="button"
+            className={`icon-btn ${attentionItems.length > 0 ? "has-alert" : ""}`}
+            onClick={() => {
+              setInboxRecipient("");
+              setInboxInitTab(attentionItems.length > 0 ? "attention" : "direct");
+              setShowInbox(true);
+            }}
+            title="Attention alerts & direct messages to agents"
+            aria-label="Attention and Direct Messages"
+          >
+            🔔
+            {attentionItems.length > 0 && <span className="bell-count">{attentionItems.length}</span>}
+          </button>
           <button
             type="button"
             className={`btn ${settings.board_paused ? "btn-paused" : ""}`}
@@ -2590,12 +3554,8 @@ export default function App() {
           >
             Protocol Rules
             <span className="rules-ver">v{rules?.version || 1}</span>
-            {rules?.has_overrides && (
-              <span title="One or more rule scopes differ from backend/default_rules/*.md"> ✎</span>
-            )}
-            {pendingProposalCount > 0 && (
-              <span className="proposal-count-badge">{pendingProposalCount}</span>
-            )}
+            {rules?.has_overrides && <span title="Customized in DB"> ✎</span>}
+            {pendingProposalCount > 0 && <span className="proposal-count-badge">{pendingProposalCount}</span>}
             {hasStaleAgent ? " ↻" : ""}
           </button>
           <button type="button" className="btn btn-primary" onClick={() => setShowNewModal(true)}>
@@ -2603,217 +3563,313 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`btn ${confirmReset ? "btn-danger" : ""}`}
-            onClick={handleReset}
+            className="icon-btn"
+            onClick={() => setShowMaintModal(true)}
+            title="About AICrewDeck & Data Maintenance (Reset)"
+            aria-label="About and Maintenance"
           >
-            {confirmReset ? "Confirm Reset" : "Reset"}
+            ⚙
           </button>
         </div>
       </header>
 
       {settings.board_paused && (
-        <div className="paused-banner">
+        <div className="paused-banner cockpit-paused-bar">
           <span>
-            <strong>Board paused:</strong> Active steps may finish safely, and no new tasks will be claimed or activated until you resume.
+            <strong>Board paused:</strong> Active steps finish safely; no new tasks start until resumed.
           </span>
-          <button type="button" className="btn btn-primary" onClick={handleTogglePause}>
+          <button type="button" className="btn btn-primary" style={{ padding: "3px 10px" }} onClick={handleTogglePause}>
             Resume
           </button>
         </div>
       )}
 
-      {agents.length > 0 && (
-        <div className="agents-strip">
-          <span className="agents-strip-label">Agents</span>
-          {agents.map((a) => {
-            const qStatus = a.quota_status || "ok";
-            const untilShort = formatUntilShort(a.unavailable_until, nowMs);
-            const showQuota = qStatus !== "ok" || a.quota_pct !== null && a.quota_pct !== undefined;
-            const chipQuotaCls =
-              qStatus === "exhausted" ? "exhausted" : qStatus === "low" ? "quota-low" : "";
-            const presence = getAgentPresence(a, nowMs);
-            return (
-              <div key={a.name} className="agent-chip-group">
+      <AgentStrip
+        agents={agents}
+        nowMs={nowMs}
+        togglingAgentPause={togglingAgentPause}
+        onEditAgent={setEditingAgent}
+        onTogglePause={handleToggleAgentPause}
+        onMessageAgent={(name) => {
+          setInboxRecipient(name);
+          setInboxInitTab("direct");
+          setShowInbox(true);
+        }}
+      />
+
+      {error && <div className="error-banner" style={{ margin: "6px 12px 0", flexShrink: 0 }}>{error}</div>}
+
+      <div className="cockpit-body">
+        <aside className="left-rail">
+          <div className="rail-controls">
+            <div className="rail-row">
+              <select
+                className="rail-select"
+                value={selectedMilestone}
+                onChange={(e) => setSelectedMilestone(e.target.value)}
+                aria-label="Filter by milestone"
+              >
+                <option value="all">All Milestones ({board.counts.total})</option>
+                {board.milestones.map((ms) => (
+                  <option key={ms.id} value={String(ms.number)}>
+                    M{ms.number}: {ms.title}
+                  </option>
+                ))}
+              </select>
+              {selectedMsObj && (
                 <button
                   type="button"
-                  className={`agent-chip agent-chip-btn ${a.rules_up_to_date ? "" : "stale"} ${chipQuotaCls} ${a.paused ? "paused" : ""} ${presence.status === "offline" ? "offline" : ""}`}
-                  title={`${presence.label} · Click to edit profile & quota · Model: ${a.model || "default"} · Status: ${a.paused ? "paused (finishes current task then holds)" : "active"} · Quota: ${qStatus}${a.quota_note ? ` (${a.quota_note})` : ""} · Capabilities: ${(a.capabilities || []).join(", ") || "none"} · Last seen ${formatTime(a.last_seen_at)}`}
-                  onClick={() => setEditingAgent(a)}
+                  className={`wt-btn ${selectedMsObj.worktree_mode === "per_task" ? "enabled" : ""}`}
+                  onClick={() => setWorktreeMilestone(selectedMsObj)}
+                  title="Configure isolated sibling git worktrees"
                 >
-                  <span
-                    className={`agent-presence-dot ${presence.status}`}
-                    title={presence.label}
-                    aria-label={presence.label}
-                  />
-                  <span className={`agent-role ${a.role}`}>{a.role}</span>
-                  <span>{a.name}</span>
-                  <span className="msg-time" style={{ fontSize: "10.5px" }}>
-                    {a.model || "model?"}
-                  </span>
-                  {a.tier && <span className={`agent-tier ${a.tier}`}>{a.tier}</span>}
-                  {a.paused && <span className="agent-paused-pill">paused</span>}
-                  {showQuota && (
-                    <span className={`agent-quota ${qStatus}`}>
-                      {qStatus}
-                      {a.quota_pct !== null && a.quota_pct !== undefined ? ` ${a.quota_pct}%` : ""}
-                      {untilShort ? ` · until ${untilShort}` : ""}
-                    </span>
-                  )}
-                  <span className={`agent-sync ${a.rules_up_to_date ? "" : "stale"}`}>
-                    v{a.rules_version_seen} {a.rules_up_to_date ? "✓" : "↻"}
-                  </span>
-                  {a.profile_overridden && <span title="Operator override active">✎</span>}
+                  ⎇ Worktrees
                 </button>
-                <button
-                  type="button"
-                  className={`agent-pause-btn ${a.paused ? "paused" : ""}`}
-                  disabled={!!togglingAgentPause[a.name]}
-                  onClick={() => handleToggleAgentPause(a)}
-                  title={
-                    a.paused
-                      ? `Resume ${a.name} (re-checks board status for relevant tasks)`
-                      : a.role === "supervisor"
-                        ? `Pause ${a.name} (stops new backlog activations & takeovers while workers continue)`
-                        : `Pause ${a.name} after its current task finishes`
-                  }
-                  aria-label={a.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
-                >
-                  {a.paused ? "▶" : "⏸"}
+              )}
+            </div>
+            <div className="rail-row">
+              <div className="rail-progress">
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${scopedPct}%` }} />
+                </div>
+                <span>{scopedCounts.done}/{scopedCounts.total} done</span>
+              </div>
+              <div className="seg-toggle" role="tablist" aria-label="Grouping mode">
+                <button type="button" className={groupMode === "status" ? "active" : ""} onClick={() => setGroupMode("status")}>
+                  Status
+                </button>
+                <button type="button" className={groupMode === "milestone" ? "active" : ""} onClick={() => setGroupMode("milestone")}>
+                  Milestone
                 </button>
               </div>
-            );
-          })}
+            </div>
+          </div>
+
+          <div className="rail-scroll">
+            {scopedTasks.length === 0 ? (
+              <p className="rules-subtitle" style={{ margin: "12px 4px" }}>
+                No tasks yet. Create one or connect your supervisor agent.
+              </p>
+            ) : groupMode === "status" ? (
+              <>
+                {activeTasks.length > 0 && (
+                  <div>
+                    <div className="rail-section-head">
+                      <span>Active Now ({activeTasks.length})</span>
+                    </div>
+                    <div className="rail-list">{activeTasks.map((t) => renderRailCard(t, false))}</div>
+                  </div>
+                )}
+
+                {upNextTasks.length > 0 && (
+                  <div>
+                    <div className="rail-section-head">
+                      <span>Up Next ({upNextTasks.length})</span>
+                    </div>
+                    <div className="rail-list">{upNextTasks.map((t) => renderRailCard(t, true))}</div>
+                  </div>
+                )}
+
+                {completedTasks.length > 0 && (
+                  <div>
+                    <button
+                      type="button"
+                      className="completed-summary-btn"
+                      onClick={() => setCompletedOpen((v) => !v)}
+                    >
+                      <span>{completedOpen ? "▾" : "▸"} Completed ({completedTasks.length})</span>
+                      <span className="msg-time" style={{ color: "var(--done)" }}>{scopedPct}%</span>
+                    </button>
+                    {completedOpen && (
+                      <div className="rail-list" style={{ marginTop: 6 }}>
+                        {completedTasks.map((t) => renderRailCard(t, true))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              scopedMilestones.map((ms) => {
+                const msOpen = ms.tasks.filter((t) => t.status !== "done" && t.status !== "failed");
+                const msDone = ms.tasks.filter((t) => t.status === "done" || t.status === "failed");
+                const doneExpanded = !!collapsedMsDone[ms.id];
+                return (
+                  <div key={ms.id}>
+                    <div className="rail-section-head">
+                      <span>M{ms.number}: {ms.title}</span>
+                      <span>{msDone.length}/{ms.tasks.length}</span>
+                    </div>
+                    <div className="rail-list">
+                      {msOpen.map((t) => renderRailCard(t, !ACTIVE_STATUSES.has(t.status)))}
+                      {msDone.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            className="completed-summary-btn"
+                            onClick={() => setCollapsedMsDone((prev) => ({ ...prev, [ms.id]: !prev[ms.id] }))}
+                          >
+                            <span>{doneExpanded ? "▾" : "▸"} Completed ({msDone.length})</span>
+                          </button>
+                          {doneExpanded && msDone.map((t) => renderRailCard(t, true))}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </aside>
+
+        <main className="right-cockpit">
+          {activeTasks.length >= 2 && (
+            <div className="active-tabs-bar">
+              <div className="active-tabs-list">
+                {activeTasks.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={`active-tab ${viewMode === "single" && t.id === selectedTaskId ? "active" : ""}`}
+                    onClick={() => {
+                      setViewMode("single");
+                      setSelectedTaskId(t.id);
+                    }}
+                  >
+                    <span className={`rail-dot ${t.status}`} />
+                    <span>{t.task_number}</span>
+                    <span className="msg-time">· {t.assigned_agent || "?"}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="seg-toggle" role="tablist" aria-label="View layout">
+                <button type="button" className={viewMode === "single" ? "active" : ""} onClick={() => setViewMode("single")}>
+                  Single
+                </button>
+                <button type="button" className={viewMode === "grid" ? "active" : ""} onClick={() => setViewMode("grid")}>
+                  ⊞ Grid
+                </button>
+              </div>
+            </div>
+          )}
+
+          {viewMode === "grid" && activeTasks.length >= 2 ? (
+            <div className="active-grid">
+              {activeTasks.map((t) => (
+                <TaskDetailPane
+                  key={t.id}
+                  task={t}
+                  agents={agents}
+                  nowMs={nowMs}
+                  activityLines={activityByTask[t.id]}
+                  onHydrateActivity={hydrateActivity}
+                  onSendMessage={handleSendMessage}
+                  onActivate={handleActivateTask}
+                  onResumeTask={handleResumeTask}
+                  onOpenFlow={setFlowTaskId}
+                  isGrid
+                  onFocusSingle={(id) => {
+                    setViewMode("single");
+                    setSelectedTaskId(id);
+                  }}
+                />
+              ))}
+            </div>
+          ) : selectedTask ? (
+            <TaskDetailPane
+              task={selectedTask}
+              agents={agents}
+              nowMs={nowMs}
+              activityLines={activityByTask[selectedTask.id]}
+              onHydrateActivity={hydrateActivity}
+              onSendMessage={handleSendMessage}
+              onActivate={handleActivateTask}
+              onResumeTask={handleResumeTask}
+              onOpenFlow={setFlowTaskId}
+              highlightMsgId={highlightMsgId}
+              focusReplyToken={focusReplyToken}
+            />
+          ) : (
+            <div className="empty-state" style={{ margin: 28 }}>
+              <h2>{board.counts.total === 0 ? "No tasks yet" : "Select a task"}</h2>
+              {board.counts.total === 0 ? (
+                <>
+                  <p>Delegate a task via the API, MCP server, or the demo script to watch agents collaborate live.</p>
+                  <code>python backend/demo_agents.py --reset</code>
+                </>
+              ) : (
+                <p>Choose any task from the left rail to inspect its details, live output, and conversation.</p>
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {toasts.length > 0 && (
+        <div className="toast-container">
+          {toasts.map((toast) => (
+            <div key={toast.id} className="toast-card">
+              <strong>{toast.title}</strong>
+              <span style={{ color: "var(--text-muted)" }}>{toast.body}</span>
+              <div className="toast-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "3px 8px" }}
+                  onClick={() => setToasts((prev) => prev.filter((x) => x.id !== toast.id))}
+                >
+                  Dismiss
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ padding: "3px 8px" }}
+                  onClick={() => {
+                    setToasts((prev) => prev.filter((x) => x.id !== toast.id));
+                    if (toast.isDirect) {
+                      setInboxInitTab("direct");
+                      setShowInbox(true);
+                    } else if (toast.taskId) {
+                      handleJumpTask(toast.taskId, toast.messageId);
+                    }
+                  }}
+                >
+                  View
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
-      <div className="toolbar">
-        <div className="filters">
-          {[
-            { id: "all", label: "All", count: counts.total },
-            { id: "in_progress", label: "Running", count: counts.in_progress },
-            { id: "needs_info", label: "Needs Info", count: counts.needs_info },
-            { id: "on_hold", label: "On Hold", count: counts.on_hold },
-            { id: "in_review", label: "In Review", count: counts.in_review },
-            { id: "changes_requested", label: "Changes Req", count: counts.changes_requested },
-            { id: "todo", label: "Todo", count: counts.todo },
-            { id: "backlog", label: "Backlog", count: counts.backlog },
-            { id: "done", label: "Done", count: counts.done },
-            { id: "failed", label: "Failed", count: counts.failed },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`filter-chip ${filter === item.id ? "active" : ""}`}
-              onClick={() => setFilter(item.id)}
-            >
-              <span>{item.label}</span>
-              <span className="filter-count">{item.count || 0}</span>
-            </button>
-          ))}
-        </div>
+      {showInbox && (
+        <InboxDrawer
+          initialTab={inboxInitTab}
+          initialRecipient={inboxRecipient}
+          attentionItems={attentionItems}
+          directMessages={directMessages}
+          agents={agents}
+          onClose={() => setShowInbox(false)}
+          onJumpTask={handleJumpTask}
+          onOpenProposals={() => setShowRulesModal(true)}
+          onSendDirect={handleSendDirect}
+          onMarkDirectRead={handleMarkDirectRead}
+        />
+      )}
 
-        <div className="toolbar-actions">
-          <button type="button" className="btn" onClick={expandAll}>
-            Expand all
-          </button>
-          <button type="button" className="btn" onClick={collapseDone}>
-            Collapse done
-          </button>
-        </div>
-      </div>
-
-      {error && <div className="error-banner">{error}</div>}
-
-      {visibleMilestones.length === 0 ? (
-        <div className="empty-state">
-          <h2>{counts.total === 0 ? "No tasks yet" : "No tasks match this filter"}</h2>
-          {counts.total === 0 ? (
-            <>
-              <p>Delegate a task via the API, MCP server, or the demo script to watch agents collaborate live.</p>
-              <code>python backend/demo_agents.py --reset</code>
-            </>
-          ) : (
-            <p>Switch back to All to view all milestones and tasks.</p>
-          )}
-        </div>
-      ) : (
-        <div className="milestones">
-          {visibleMilestones.map((ms) => {
-            const mc = ms.counts || EMPTY_COUNTS;
-            const pct = mc.total > 0 ? Math.round((mc.done / mc.total) * 100) : 0;
-            const isCollapsed = !!collapsedMilestones[ms.id];
-
-            return (
-              <section key={ms.id} className="milestone">
-                <div
-                  className="milestone-header"
-                  onClick={() =>
-                    setCollapsedMilestones((prev) => ({ ...prev, [ms.id]: !prev[ms.id] }))
-                  }
-                >
-                  <div className="milestone-title-group">
-                    <span className={`chevron ${isCollapsed ? "" : "open"}`}>▸</span>
-                    <span className="milestone-badge">M{ms.number}</span>
-                    <span className="milestone-title">{ms.title}</span>
-                  </div>
-
-                  <div className="milestone-meta">
-                    <button
-                      type="button"
-                      className={`wt-btn ${ms.worktree_mode === "per_task" ? "enabled" : ""}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setWorktreeMilestone(ms);
-                      }}
-                      title="Configure isolated git worktrees for this milestone"
-                    >
-                      ⎇ {ms.worktree_mode === "per_task" ? `worktrees: ${ms.integration_branch}` : "Worktrees"}
-                    </button>
-                    <span>
-                      {mc.done}/{mc.total} done
-                      {mc.in_progress > 0 ? ` · ${mc.in_progress} running` : ""}
-                      {mc.in_review > 0 ? ` · ${mc.in_review} in review` : ""}
-                      {mc.changes_requested > 0 ? ` · ${mc.changes_requested} fixes req` : ""}
-                      {mc.on_hold > 0 ? ` · ${mc.on_hold} on hold` : ""}
-                      {mc.needs_info > 0 ? ` · ${mc.needs_info} waiting` : ""}
-                      {mc.backlog > 0 ? ` · ${mc.backlog} backlog` : ""}
-                    </span>
-                    <div className="progress-track" aria-label={`${pct}% complete`}>
-                      <div className="progress-fill" style={{ width: `${pct}%` }} />
-                    </div>
-                  </div>
-                </div>
-
-                {!isCollapsed && (
-                  <div className="milestone-tasks">
-                    {ms.tasks.map((task) => {
-                      const expanded =
-                        task.id in expandedOverrides
-                          ? expandedOverrides[task.id]
-                          : defaultExpandedForStatus(task.status);
-                      return (
-                        <TaskCard
-                          key={task.id}
-                          task={task}
-                          expanded={expanded}
-                          onToggle={handleToggleTask}
-                          onSendMessage={handleSendMessage}
-                          onActivate={handleActivateTask}
-                          onResumeTask={handleResumeTask}
-                          onOpenFlow={setFlowTaskId}
-                          agents={agents}
-                          nowMs={nowMs}
-                          activityLines={activityByTask[task.id]}
-                          onHydrateActivity={hydrateActivity}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            );
-          })}
-        </div>
+      {showMaintModal && (
+        <MaintenanceModal
+          board={board}
+          agents={agents}
+          rules={rules}
+          proposals={proposals}
+          docsSynced={docsSynced}
+          onClose={() => setShowMaintModal(false)}
+          onResetDone={() => {
+            hydratedActivityRef.current.clear();
+            setActivityByTask({});
+            loadBoard();
+          }}
+        />
       )}
 
       {showNewModal && <NewTaskModal onClose={() => setShowNewModal(false)} onCreated={() => {}} />}
