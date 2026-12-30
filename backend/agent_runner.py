@@ -546,7 +546,11 @@ def _format_dm_block(direct_messages: list[dict[str, Any]] | None, agent: str) -
         + f"] {m.get('from_agent', 'human')} -> {m.get('to_agent', agent)}: {m.get('body', '')}"
         for m in direct_messages
     ]
-    return "## Direct Messages from Human (Read First)\n" + "\n".join(dm_lines) + "\n\n"
+    return (
+        "## Direct Messages from Human (Read First)\n"
+        + "\n".join(dm_lines)
+        + "\n*(Reply in the SAME thread using `send_direct_message(to_agent=\"human\", reply_to_id=<dm_id>, body=\"...\")` — do NOT reply as an unrelated task message.)*\n\n"
+    )
 
 
 def build_supervisor_prompt(

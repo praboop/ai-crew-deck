@@ -708,6 +708,28 @@ async def release_resource(
 
 
 @mcp.tool()
+async def send_direct_message(
+    to_agent: str = "human",
+    body: str = "",
+    from_agent: str = "",
+    reply_to_id: int = 0,
+) -> dict[str, Any]:
+    """Send or reply to a direct message outside task threads.
+
+    When replying to an incoming direct message `[DM #<id>]`, ALWAYS pass `reply_to_id=<id>`
+    so your answer stays grouped inside the same thread card in the dashboard UI.
+    """
+    payload: dict[str, Any] = {
+        "from_agent": (from_agent or DEFAULT_AGENT or "supervisor").strip(),
+        "to_agent": to_agent.strip(),
+        "body": body.strip(),
+    }
+    if reply_to_id > 0:
+        payload["reply_to_id"] = reply_to_id
+    return await _request("POST", "/api/messages/direct", json_body=payload)
+
+
+@mcp.tool()
 async def close_thread(thread_key: str, agent: str = "") -> dict[str, Any]:
     """Close a resolved human escalation or direct-message thread (e.g. 'task:<task_id>:<root_msg_id>' or 'dm:<root_id>')."""
     return await _request(
