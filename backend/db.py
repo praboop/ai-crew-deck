@@ -581,7 +581,13 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "Solo-fix & context hygiene rule" not in sup_row["content"] and "supersedes/resolves" in sup_row["content"]:
+            if sup_row and "High-model collaboration" not in sup_row["content"] and "Solo-fix & context hygiene rule" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                conn.execute(
+                    "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
+                    (DEFAULT_RULES["supervisor"], next_v, now),
+                )
+            elif sup_row and "Solo-fix & context hygiene rule" not in sup_row["content"] and "supersedes/resolves" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 conn.execute(
                     "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
@@ -987,6 +993,7 @@ def get_settings() -> dict[str, Any]:
             "max_review_rounds": _get_max_review_rounds_conn(conn),
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
+            "cross_model_consult_enabled": _get_bool_setting(conn, "cross_model_consult_enabled", True),
             "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
             "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
@@ -1002,6 +1009,7 @@ def update_settings(
     max_review_rounds: int | None = None,
     board_paused: bool | None = None,
     auto_activate_unblocked: bool | None = None,
+    cross_model_consult_enabled: bool | None = None,
     runner_shutdown_mode: str | None = None,
     runner_shutdown_timeout_sec: int | None = None,
 ) -> dict[str, Any]:
@@ -1042,6 +1050,17 @@ def update_settings(
                 """,
                 ("1" if auto_activate_unblocked else "0", now),
             )
+        if cross_model_consult_enabled is not None:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('cross_model_consult_enabled', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                ("1" if cross_model_consult_enabled else "0", now),
+            )
         if runner_shutdown_mode is not None:
             mode = runner_shutdown_mode.strip().lower()
             if mode not in ("graceful", "detached"):
@@ -1073,6 +1092,7 @@ def update_settings(
             "max_review_rounds": _get_max_review_rounds_conn(conn),
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
+            "cross_model_consult_enabled": _get_bool_setting(conn, "cross_model_consult_enabled", True),
             "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
             "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
@@ -3049,6 +3069,7 @@ def get_board() -> dict[str, Any]:
             "max_review_rounds": limit,
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
+            "cross_model_consult_enabled": _get_bool_setting(conn, "cross_model_consult_enabled", True),
             "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
             "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
@@ -3463,6 +3484,14 @@ def reset_board(
                 INSERT INTO settings (key, value, updated_at)
                 VALUES ('auto_activate_unblocked', '0', ?)
                 ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('cross_model_consult_enabled', '1', ?)
+                ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
                 """,
                 (now,),
             )

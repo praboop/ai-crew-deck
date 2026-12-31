@@ -3906,6 +3906,22 @@ function MaintenanceModal({
     }
   }
 
+  async function handleToggleConsult(checked) {
+    setWorkflowError("");
+    setWorkflowNotice("");
+    try {
+      const updated = await saveSettings({ cross_model_consult_enabled: checked });
+      if (!("cross_model_consult_enabled" in updated)) {
+        setWorkflowError("Running backend is outdated — restart uvicorn to toggle high-model collaboration.");
+        return;
+      }
+      onSettingsSaved?.(updated);
+      setWorkflowNotice(`High-model collaboration ${updated.cross_model_consult_enabled ? "enabled" : "disabled"}.`);
+    } catch (err) {
+      setWorkflowError(err.message);
+    }
+  }
+
   async function handleSaveRestart() {
     const parsedTimeout = Number(shutdownTimeout);
     if (!Number.isInteger(parsedTimeout) || parsedTimeout < 5 || parsedTimeout > 300) {
@@ -4284,6 +4300,24 @@ function MaintenanceModal({
                         onChange={(e) => handleToggleAutoActivate(e.target.checked)}
                       />
                       <span>{settings?.auto_activate_unblocked ? "Enabled" : "Manual"}</span>
+                    </label>
+                  </div>
+                </div>
+                <div className="settings-card">
+                  <div className="settings-card-row">
+                    <div className="settings-label">
+                      <span>High-model collaboration (consults)</span>
+                      <span className="settings-hint">
+                        On by default. Encourages supervisors to request a 1-shot read-only second opinion from another available <code>high</code>-tier / supervisor model on <strong>milestone story/DAG breakdown</strong> and <strong>complex diagnosis</strong>. Skips silently when no peer is available.
+                      </span>
+                    </div>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", paddingTop: 2 }}>
+                      <input
+                        type="checkbox"
+                        checked={settings?.cross_model_consult_enabled !== false}
+                        onChange={(e) => handleToggleConsult(e.target.checked)}
+                      />
+                      <span>{settings?.cross_model_consult_enabled !== false ? "Enabled" : "Off"}</span>
                     </label>
                   </div>
                 </div>
