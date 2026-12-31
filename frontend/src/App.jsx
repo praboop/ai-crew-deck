@@ -3351,6 +3351,9 @@ function InboxDrawer({
   directMessages,
   threadStates,
   agents,
+  runnerConfigs = [],
+  runnerStatuses = {},
+  nowMs = Date.now(),
   onClose,
   onJumpTask,
   onOpenProposals,
@@ -3370,6 +3373,7 @@ function InboxDrawer({
     agents[0]?.name ||
     "supervisor";
   const [toAgent, setToAgent] = useState(defaultTo);
+  const [customToMode, setCustomToMode] = useState(false);
   const [body, setBody] = useState("");
   const [replyTo, setReplyTo] = useState(null);
   const [activeTaskReplyKey, setActiveTaskReplyKey] = useState(null);
@@ -3580,6 +3584,27 @@ function InboxDrawer({
     return s.length > n ? `${s.slice(0, n)}…` : s;
   };
 
+  const sortedRailAgents = useMemo(
+    () =>
+      [...agents].sort((a, b) => {
+        if (a.role !== b.role) return a.role === "supervisor" ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      }),
+    [agents]
+  );
+
+  const pendingDmCountByAgent = useMemo(() => {
+    const counts = {};
+    for (const m of directMessages) {
+      if (m.from_agent === "human" && !m.read_at) {
+        counts[m.to_agent] = (counts[m.to_agent] || 0) + 1;
+      } else if (m.to_agent === "human" && !m.read_at) {
+        counts[m.from_agent] = (counts[m.from_agent] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [directMessages]);
+
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
@@ -3588,6 +3613,74 @@ function InboxDrawer({
           <button type="button" className="btn" onClick={onClose}>Close</button>
         </div>
 
+        <div className="drawer-split">
+          <aside className="dm-agent-rail" aria-label="Direct message recipients">
+            <div className="dm-agent-rail-head">Send To</div>
+            {sortedRailAgents.map((a) => {
+              const rCfg = runnerConfigs.find((rc) => rc.agent_name === a.name);
+              const rSt = runnerStatuses[a.name];
+              const presence = getAgentPresence(a, nowMs, {
+                configured: !!(rCfg && rCfg.cmd && rCfg.workspace),
+                running: !!rSt?.running,
+              });
+              const isSelected = !customToMode && toAgent === a.name;
+              const qStatus = a.quota_status || "ok";
+              const subText =
+                presence.status === "working"
+                  ? `working${presence.target ? ` · ${presence.target}` : ""}`
+                  : a.paused
+                  ? "paused"
+                  : qStatus === "exhausted"
+                  ? a.cooldown_elapsed
+                    ? "unverified"
+                    : "exhausted"
+                  : presence.status === "online"
+                  ? "online"
+                  : "offline";
+              const badge = pendingDmCountByAgent[a.name] || 0;
+              return (
+                <button
+                  key={a.name}
+                  type="button"
+                  className={`dm-agent-item ${isSelected ? "active" : ""}`}
+                  title={`${agentLabel(a)}${a.display_name && a.display_name !== a.name ? ` (${a.name})` : ""} · ${a.role} · ${presence.label}`}
+                  onClick={() => {
+                    setCustomToMode(false);
+                    setToAgent(a.name);
+                    setReplyTo(null);
+                    composeRef.current?.focus();
+                  }}
+                >
+                  <span className={`dm-agent-icon ${a.role}`}>
+                    <span>{a.role === "supervisor" ? "🧭" : "⚡"}</span>
+                    <span className={`agent-presence-dot ${presence.status}`} />
+                  </span>
+                  <span className="dm-agent-meta">
+                    <span className="dm-agent-name">{agentLabel(a)}</span>
+                    <span className="dm-agent-sub">{subText}</span>
+                  </span>
+                  {badge > 0 && <span className="proposal-count-badge">{badge}</span>}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className={`dm-agent-item ${customToMode ? "active" : ""}`}
+              onClick={() => {
+                setCustomToMode(true);
+                setReplyTo(null);
+              }}
+              title="Queue a message for an unregistered agent ID"
+            >
+              <span className="dm-agent-icon">＋</span>
+              <span className="dm-agent-meta">
+                <span className="dm-agent-name">Custom ID</span>
+                <span className="dm-agent-sub">unregistered</span>
+              </span>
+            </button>
+          </aside>
+
+          <div className="dm-main-col">
         <div className="drawer-tabs">
           <button type="button" className={`rules-tab ${filter === "open" ? "active" : ""}`} onClick={() => setFilter("open")}>
             Open {openTaskCount + openDmCount + nonDirectAttention.length > 0 ? `(${openTaskCount + openDmCount + nonDirectAttention.length})` : ""}
@@ -3868,21 +3961,22 @@ function InboxDrawer({
               </button>
             </div>
           )}
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <label style={{ fontSize: 12, color: "var(--text-muted)" }}>To</label>
-            <input
-              list="dm-recipients"
-              value={toAgent}
-              onChange={(e) => setToAgent(e.target.value)}
-              placeholder="agent name (e.g. supervisor)"
-              className="rail-select"
-              style={{ flex: 1 }}
-            />
-            <datalist id="dm-recipients">
-              {recipients.map((name) => (
-                <option key={name} value={name} />
-              ))}
-            </datalist>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>To</span>
+            {customToMode ? (
+              <input
+                value={toAgent}
+                onChange={(e) => setToAgent(e.target.value)}
+                placeholder="agent ID (e.g. worker-3)"
+                className="rail-select"
+                style={{ flex: 1 }}
+              />
+            ) : (
+              <span className="dm-to-pill">
+                <span>{targetAgentObj?.role === "supervisor" ? "🧭" : "⚡"}</span>
+                <span>{targetAgentObj ? agentLabel(targetAgentObj) : toAgent || "select agent"}</span>
+              </span>
+            )}
           </div>
           <span className="settings-hint">
             {targetAgentObj?.role === "worker"
@@ -3893,7 +3987,7 @@ function InboxDrawer({
             ref={composeRef}
             value={body}
             onChange={(e) => setBody(e.target.value)}
-            placeholder={replyTo ? "Write your thread reply..." : `Start a new direct thread with ${toAgent || "agent"}...`}
+            placeholder={replyTo ? "Write your thread reply..." : `Start a new direct thread with ${targetAgentObj ? agentLabel(targetAgentObj) : toAgent || "agent"}...`}
           />
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button type="submit" className="btn btn-primary" disabled={sending || !body.trim() || !toAgent.trim()}>
@@ -3901,6 +3995,8 @@ function InboxDrawer({
             </button>
           </div>
         </form>
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -6660,6 +6756,9 @@ export default function App() {
           directMessages={directMessages}
           threadStates={threadStates}
           agents={agents}
+          runnerConfigs={runnerConfigs}
+          runnerStatuses={runnerStatuses}
+          nowMs={nowMs}
           onClose={() => setShowInbox(false)}
           onJumpTask={handleJumpTask}
           onOpenProposals={() => {
