@@ -3753,7 +3753,7 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
     { id: "workflow", icon: "⚙", title: "Workflow", sub: "Review cap & DAG automation" },
     { id: "restart", icon: "↻", title: "Restart & Runners", sub: "Stop timeout & detached mode" },
     { id: "reset", icon: "⚠", title: "Data & Reset", sub: "Selective cleanup · irreversible", danger: true },
-    { id: "about", icon: "ℹ", title: "About", sub: "Version, license & live stats" },
+    { id: "about", icon: "ℹ", title: "About", sub: "Version, license & repository" },
   ];
 
   return (
@@ -3922,6 +3922,9 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
                 {error && <div className="error-banner">{error}</div>}
                 {notice && <p className="rules-status" style={{ margin: 0 }}>{notice}</p>}
                 <div className="settings-card">
+                  <p className="rules-subtitle" style={{ margin: 0, fontFamily: "var(--mono)", fontSize: 11.5 }}>
+                    Current data: {board.milestones.length} milestone(s) · {counts.total} task(s) ({counts.done} done) · {agents.length} agent(s) · rules v{rules?.version || 1} · {proposals.length} proposal(s)
+                  </p>
                   <div className="reset-checks" style={{ margin: 0 }}>
                     <label className="reset-check">
                       <input type="checkbox" checked={opts.tasks} onChange={(e) => setOpts({ ...opts, tasks: e.target.checked })} />
@@ -4004,10 +4007,6 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
                       <a className="about-link" href={REPO_URL} target="_blank" rel="noreferrer">
                         {REPO_URL}
                       </a>
-                    </span>
-                    <span className="about-key">Live State</span>
-                    <span style={{ fontFamily: "var(--mono)", fontSize: 12 }}>
-                      {board.milestones.length} milestone(s) · {counts.total} task(s) ({counts.done} done) · {agents.length} agent(s) · rules v{rules?.version || 1} · {proposals.length} proposal(s)
                     </span>
                   </div>
                 </div>
