@@ -60,9 +60,26 @@ Tracked enhancements for future releases. Completed features are documented in [
   - Attribute **both** worker execution and supervisor review turns to each task so total ROI reflects review-loop overhead.
   - Extend `get_metrics()` and the Metrics modal with `avg_tokens_per_task`, `avg_credits_per_task`, `avg_cost_usd`, and explicit **`usage_coverage`** (`n/total` tasks reported) so partial data never misleads routing decisions. Keep `first_pass_rate` as the primary quality gate.
 
+### 7. Multi-Project Support (`Planned` — Design Agreed)
+- **Status:** Designed (not yet implemented).
+- **Architecture:** **Single AICrewDeck instance** with first-class `projects` (rather than multi-instance) so quotas, live presence, and machine-wide resource/port locks remain shared while milestones, tasks, and worktrees are isolated per project.
+- **Scope split:**
+  - **Machine-global:** `agents` (identity, profile, quota/429 state, global pause, presence), `resources` & `resource_leases`, CLI command templates, and global base `protocol_rules`.
+  - **Project-scoped:** `projects(id, slug, name, repo_root, default_branch, worktree_mode, worktree_copy_files)`, `milestones` (`UNIQUE(project_id, number)`), `tasks` (via `milestone_id`), worktrees, `runner_configs` keyed by `(project_id, agent_name)`, and optional `project_rules` overrides.
+- **Parallel projects & visibility:**
+  - Switching the top-bar **Project Switcher** is strictly a **view change**—background projects keep running undisturbed.
+  - Switcher dropdown shows live status dots per project (running / needs attention / idle) plus a background summary cue (`• N bg`). Global `🔔` Bell tags threads with `[Project]` so background escalations surface immediately.
+- **Explicit controls (zero auto-hopping):**
+  - Agents **only** claim tasks in the project they are explicitly assigned/started on—idle agents never jump across projects automatically.
+  - Top-bar controls apply **only to the active project**: `Pause Project`, `▶ Start Project` / `■ Stop Project`, and the project's `Agent Strip` (per-project `▶/■` and `⏸/▶`). Global **`Pause All Projects`** remains in the `⚙` / switcher menu for maintenance, restarts, or emergency stops across every project.
+  - Starting a project skips any agent already running on another project and surfaces a notice; explicit **Reassign** either moves idle agents immediately or **drains gracefully** (finishes the current task, then switches workspace; optional `Checkpoint & switch now` override).
+- **Project-specific rules (zero-token repeat startups + human approval):**
+  - Two-layer rules: global base rules + optional `project_rules(project_id, scope, agent_name?)` overrides/addenda.
+  - `register_agent(project=...)` returns `project_rules_configured: true|false`; supervisors inspect project conventions **only** when `false` (0 extra tokens on subsequent launches) and submit overrides through the existing **Proposals** flow requiring human **Approve & Push** (plus a `No Overrides Needed` action).
+
 ## Deferred / Parked
 
-### 7. Event-Driven Triage / "Scrum Master" Agent
+### 8. Event-Driven Triage / "Scrum Master" Agent
 - **Status:** Deferred (parked for now)
 - **Rationale:** Routine monitoring (counting completed tasks, rotating supervisor sessions, checking heartbeats/SSE disconnects, expiring leases) belongs in deterministic backend/runner code (#1–#4 above), **not** an always-on LLM loop.
 - **Where an LLM triage role *might* help later:** Only as an **exception-triggered** helper (not polling!) for ambiguous escalations—summarizing stalled milestones for the human, suggesting task splits, or flagging scope conflicts in incoming human direct messages.
