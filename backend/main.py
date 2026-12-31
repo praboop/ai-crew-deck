@@ -101,8 +101,8 @@ def _flush_pending_checkpoints() -> int:
 
 
 def _managed_pids_file() -> Path:
-    db_key = os.environ.get("AICREWDECK_DB") or os.environ.get("TASKBOARD_DB") or str(db.DB_PATH)
-    digest = hashlib.sha256(str(Path(db_key).resolve()).encode("utf-8")).hexdigest()[:12]
+    db_key = str(db.get_db_path().resolve())
+    digest = hashlib.sha256(db_key.encode("utf-8")).hexdigest()[:12]
     return Path(tempfile.gettempdir()) / f"aicrewdeck_managed_pids_{digest}.json"
 
 
