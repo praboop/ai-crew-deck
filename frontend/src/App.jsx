@@ -3760,19 +3760,17 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
               />
               <span><strong>Graceful checkpoint &amp; stop</strong> — sends stop signal so active runners save an <code>on_hold</code> checkpoint before exiting.</span>
             </label>
-            <label className="reset-check">
-              <input
-                type="radio"
-                name="runner_shutdown_mode"
-                value="detached"
-                checked={restartMode === "detached"}
-                onChange={() => setRestartMode("detached")}
-              />
-              <span><strong>Detached (survive restarts)</strong> — keeps runners alive across <code>uvicorn</code> restarts; they reconnect automatically when the server returns.</span>
-            </label>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12, color: restartMode === "detached" ? "var(--text-dim)" : "var(--text-muted)" }}>
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                marginLeft: 24,
+                marginBottom: 4,
+                fontSize: 12,
+                color: restartMode === "detached" ? "var(--text-dim)" : "var(--text-muted)",
+              }}
+            >
               <span>Graceful timeout (sec):</span>
               <input
                 type="number"
@@ -3786,6 +3784,18 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
                 aria-label="Graceful runner shutdown timeout in seconds"
               />
             </label>
+            <label className="reset-check">
+              <input
+                type="radio"
+                name="runner_shutdown_mode"
+                value="detached"
+                checked={restartMode === "detached"}
+                onChange={() => setRestartMode("detached")}
+              />
+              <span><strong>Detached (survive restarts)</strong> — keeps runners alive across <code>uvicorn</code> restarts; they reconnect automatically when the server returns.</span>
+            </label>
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button
               type="button"
               className="btn btn-primary"
