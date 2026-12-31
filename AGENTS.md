@@ -23,7 +23,7 @@
 ### 2. Task Lifecycle & Enforced Review Loop
 - **Files:** `backend/db.py`, `backend/main.py`
 - **Behavior:** Valid statuses: `backlog`, `todo`, `in_progress`, `needs_info`, `on_hold`, `in_review`, `changes_requested`, `done`, `failed`. Message kinds: `delegate`, `status`, `question`, `answer`, `review_request`, `review_feedback`, `result`, `error`.
-  - Workers cannot mark tasks `done` directly (`403`/`409`). Only `source_agent` (`supervisor`) or `human` can call `approve_task` / `request_changes` / `activate_task`.
+  - Workers cannot mark tasks `done` directly (`403`/`409`). Only `source_agent` (`supervisor`) or `human` can call `approve_task` / `request_changes` / `activate_task` — and when `source_agent` is paused, exhausted, or removed, any active `role="supervisor"` automatically inherits reviewer authority (`_is_reviewer`), `submit_for_review` routes to an active supervisor (or `human`) instead of the paused one, and `resume_task` transfers `source_agent` when reassigning to an active supervisor.
   - Auto-transitions on `post_message`: `question` → `needs_info`, `answer` → `in_progress`, `review_request` → `in_review`, `review_feedback` → `changes_requested`.
 - **Review cap:** `settings.max_review_rounds` (default `5`, range `1–50`). When automated `review_feedback` reaches the cap, `ReviewLimitReached` escalates the task to `needs_info` targeting `human` and returns `409`.
 - **Endpoints:** `POST /api/tasks`, `PATCH /api/tasks/{id}`, `POST /api/tasks/{id}/activate`, `POST /api/tasks/{id}/claim`, `POST /api/tasks/{id}/review`, `POST /api/tasks/{id}/request-changes`, `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/complete`, `PATCH /api/tasks/{id}/status`, `POST/GET /api/tasks/{id}/messages`.

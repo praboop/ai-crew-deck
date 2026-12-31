@@ -1191,9 +1191,50 @@ def _escalate_review_limit(
     )
 
 
-def _is_reviewer(task: dict[str, Any], agent: str) -> bool:
+def _agent_is_available_conn(conn: sqlite3.Connection, name: str) -> tuple[bool, str]:
+    """Return (is_available, role) for an agent name inside an open connection."""
+    clean = (name or "").strip()
+    if not clean:
+        return False, ""
+    row = conn.execute(
+        "SELECT role, paused, quota_status FROM agents WHERE name = ?",
+        (clean,),
+    ).fetchone()
+    if not row:
+        return False, ""
+    role = (row["role"] or "").strip().lower()
+    paused = bool(row["paused"])
+    exhausted = (row["quota_status"] or "ok").strip().lower() == "exhausted"
+    return (not paused and not exhausted), role
+
+
+def _is_reviewer(task: dict[str, Any], agent: str, conn: sqlite3.Connection | None = None) -> bool:
     clean = agent.strip()
-    return clean == task["source_agent"] or clean == "human"
+    if clean == task["source_agent"] or clean == "human":
+        return True
+    if conn is not None:
+        caller_avail, caller_role = _agent_is_available_conn(conn, clean)
+        if caller_avail and caller_role == "supervisor":
+            src_avail, _ = _agent_is_available_conn(conn, task.get("source_agent", ""))
+            if not src_avail:
+                return True
+    return False
+
+
+def _resolve_active_reviewer(conn: sqlite3.Connection, source_agent: str, submitter: str) -> str:
+    """Return source_agent if available; else an active supervisor; else 'human'."""
+    src_avail, _ = _agent_is_available_conn(conn, source_agent)
+    if src_avail:
+        return source_agent
+    sub_avail, sub_role = _agent_is_available_conn(conn, submitter)
+    if sub_avail and sub_role == "supervisor":
+        return submitter.strip()
+    rows = conn.execute(
+        "SELECT name FROM agents WHERE role = 'supervisor' AND paused = 0 AND quota_status != 'exhausted' ORDER BY name ASC"
+    ).fetchall()
+    if rows:
+        return str(rows[0]["name"])
+    return "human"
 
 
 # ---------- Protocol Rules & Agents ----------
@@ -2098,7 +2139,7 @@ def update_task(
         existing = _task_with_milestone(conn, task_id)
         if not existing:
             raise LookupError(f"Task {task_id} not found")
-        if not _is_reviewer(existing, agent_clean):
+        if not _is_reviewer(existing, agent_clean, conn):
             raise PermissionError(
                 f"Only source agent '{existing['source_agent']}' (or 'human') can update task details."
             )
@@ -2164,7 +2205,7 @@ def activate_task(
         existing = _task_with_milestone(conn, task_id)
         if not existing:
             raise LookupError(f"Task {task_id} not found")
-        if not _is_reviewer(existing, agent_clean):
+        if not _is_reviewer(existing, agent_clean, conn):
             raise PermissionError(
                 f"Only source agent '{existing['source_agent']}' (or 'human') can activate a backlog task."
             )
@@ -2386,6 +2427,7 @@ def submit_for_review(task_id: int, agent: str, summary: str) -> tuple[dict[str,
             raise PermissionError(f"Task {task_id} is already approved and done.")
 
         assigned = existing["assigned_agent"] or agent_clean
+        reviewer_target = _resolve_active_reviewer(conn, existing["source_agent"], agent_clean)
         conn.execute(
             "UPDATE tasks SET status = 'in_review', assigned_agent = ?, updated_at = ? WHERE id = ?",
             (assigned, now, task_id),
@@ -2395,7 +2437,7 @@ def submit_for_review(task_id: int, agent: str, summary: str) -> tuple[dict[str,
             INSERT INTO messages (task_id, from_agent, to_agent, kind, body, created_at)
             VALUES (?, ?, ?, 'review_request', ?, ?)
             """,
-            (task_id, agent_clean, existing["source_agent"], summary.strip(), now),
+            (task_id, agent_clean, reviewer_target, summary.strip(), now),
         )
         task = _task_with_milestone(conn, task_id)
         msg = _row_to_dict(
@@ -2412,7 +2454,7 @@ def request_changes(task_id: int, agent: str, feedback: str) -> tuple[dict[str, 
         existing = _task_with_milestone(conn, task_id)
         if not existing:
             raise LookupError(f"Task {task_id} not found")
-        if not _is_reviewer(existing, agent_clean):
+        if not _is_reviewer(existing, agent_clean, conn):
             raise PermissionError(
                 f"Only source agent '{existing['source_agent']}' (or 'human') can request changes."
             )
@@ -2453,7 +2495,7 @@ def approve_task(
         existing = _task_with_milestone(conn, task_id)
         if not existing:
             raise LookupError(f"Task {task_id} not found")
-        if not _is_reviewer(existing, agent_clean):
+        if not _is_reviewer(existing, agent_clean, conn):
             raise PermissionError(
                 f"Workers cannot mark tasks done directly. Call submit_for_review so '{existing['source_agent']}' can review and approve."
             )
@@ -2508,9 +2550,15 @@ def resume_task(
             else existing["assigned_agent"]
         )
         reassigned = bool(target and target != existing["assigned_agent"])
+        new_source = existing["source_agent"]
+        if reassigned and target:
+            tgt_avail, tgt_role = _agent_is_available_conn(conn, target)
+            src_avail, _ = _agent_is_available_conn(conn, existing["source_agent"])
+            if tgt_avail and tgt_role == "supervisor" and not src_avail:
+                new_source = target
         conn.execute(
-            "UPDATE tasks SET status = 'todo', assigned_agent = ?, updated_at = ? WHERE id = ?",
-            (target, now, task_id),
+            "UPDATE tasks SET status = 'todo', assigned_agent = ?, source_agent = ?, updated_at = ? WHERE id = ?",
+            (target, new_source, now, task_id),
         )
         updated_agent: dict[str, Any] | None = None
         if target and (clean_agent == "human" or not reassigned):
@@ -3053,7 +3101,7 @@ def update_task_status(
         if not existing:
             raise LookupError(f"Task {task_id} not found")
 
-        if status == "done" and not _is_reviewer(existing, agent_clean):
+        if status == "done" and not _is_reviewer(existing, agent_clean, conn):
             raise PermissionError(
                 f"Workers cannot mark tasks done directly. Call submit_for_review so '{existing['source_agent']}' can review and approve."
             )
@@ -3128,7 +3176,7 @@ def add_message(
         if not existing:
             raise LookupError(f"Task {task_id} not found")
 
-        if status_override == "done" and not _is_reviewer(existing, clean_from):
+        if status_override == "done" and not _is_reviewer(existing, clean_from, conn):
             raise PermissionError(
                 f"Workers cannot mark tasks done directly. Call submit_for_review so '{existing['source_agent']}' can review and approve."
             )
