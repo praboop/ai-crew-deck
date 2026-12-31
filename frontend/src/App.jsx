@@ -2952,7 +2952,11 @@ function AgentStrip({
                 </span>
               )}
               {a.paused && <span className="agent-chip-flag paused">paused</span>}
-              {qStatus !== "ok" && <span className={`agent-chip-flag ${qStatus}`}>{qStatus}</span>}
+              {qStatus !== "ok" && (
+                <span className={`agent-chip-flag ${qStatus}`} title={a.cooldown_elapsed ? "Cooldown elapsed — awaiting verified probe or manual Resume" : ""}>
+                  {a.cooldown_elapsed ? "unverified" : qStatus}
+                </span>
+              )}
               {!a.rules_up_to_date && <span className="agent-sync stale" title="Rules update pending">↻</span>}
             </button>
             <button

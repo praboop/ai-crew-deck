@@ -835,10 +835,11 @@ def _hydrate_agent(d: dict[str, Any], current_version: int) -> dict[str, Any]:
     now_ts = datetime.now(timezone.utc).timestamp()
     until_ts = _parse_iso(until_str) if until_str else None
     cooldown_active = bool(until_ts is not None and until_ts > now_ts)
-    if status == "exhausted" and until_ts is not None and not cooldown_active:
-        # Cooldown window expired; treat as available again until next error.
-        status = "ok"
+    cooldown_elapsed = bool(status == "exhausted" and until_ts is not None and not cooldown_active)
+    # Never auto-flip exhausted -> ok merely because unavailable_until elapsed;
+    # require explicit verification (PONG probe, clean rc=0 turn, or human Resume).
     d["quota_status"] = status
+    d["cooldown_elapsed"] = cooldown_elapsed
     d["paused"] = bool(d.get("paused", 0))
     d["paused_note"] = d.get("paused_note") or ""
     d["is_available"] = status != "exhausted" and not d["paused"]

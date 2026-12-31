@@ -1708,7 +1708,16 @@ def _run_supervisor_loop(
             task_number=(task_obj or {}).get("task_number", ""),
             trigger=trigger_kind,
         )
-        if not args.dry_run and rc != 0:
+        if not args.dry_run and rc == 0:
+            # Verify recovery only after an actual clean CLI turn succeeds.
+            try:
+                ags = client.get("/api/agents", timeout=5.0).json().get("agents", [])
+                me = next((a for a in ags if a.get("name") == args.agent), None)
+                if me and (me.get("quota_status") == "exhausted" or me.get("unavailable_until")):
+                    client.post(f"/api/agents/{args.agent}/resume", json={}, timeout=5.0)
+            except Exception:
+                pass
+        elif not args.dry_run and rc != 0:
             is_quota, quota_line, until_ts, _ = _detect_quota_exhaustion(recent_lines)
             if is_quota:
                 log("WARN", f"Supervisor quota exhausted (retry at {until_ts or 'unknown'}): {quota_line[:160]}")
