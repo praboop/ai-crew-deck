@@ -497,6 +497,13 @@ class ActivityPostRequest(BaseModel):
     lines: list[str] = Field(..., min_length=1)
 
 
+class AgentStateRequest(BaseModel):
+    busy: bool
+    task_id: int | None = None
+    task_number: str = ""
+    trigger: str = ""
+
+
 class CheckpointRequest(BaseModel):
     agent: str = Field(..., min_length=1)
     summary: str = Field(..., min_length=1)
@@ -786,7 +793,7 @@ def _auto_close_task_threads(task_id: int) -> None:
 def _broadcast_agent_presence(name: str) -> None:
     for agent in db.list_agents():
         if agent.get("name") == name:
-            hub.broadcast("agent_updated", {"agent": agent})
+            hub.broadcast("agent_updated", {"agent": hub.hydrate_agent_presence(agent)})
             return
 
 
@@ -1126,6 +1133,22 @@ def post_agent_console(name: str, payload: ActivityPostRequest):
 def get_agent_console(name: str):
     clean_name = name.strip()
     return {"agent": clean_name, "lines": hub.get_console(clean_name)}
+
+
+@app.post("/api/agents/{name}/state")
+def post_agent_state(name: str, payload: AgentStateRequest):
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Agent name required")
+    state = hub.set_agent_activity(
+        clean_name,
+        busy=payload.busy,
+        task_id=payload.task_id,
+        task_number=payload.task_number,
+        trigger=payload.trigger,
+    )
+    _broadcast_agent_presence(clean_name)
+    return {"ok": True, "agent": clean_name, "state": state}
 
 
 # ---------- Managed Runner Launcher ----------

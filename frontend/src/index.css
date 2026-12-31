@@ -932,12 +932,28 @@ body {
 }
 
 .agent-presence-dot {
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
   flex-shrink: 0;
   display: inline-block;
   border: 1.5px solid rgba(0, 0, 0, 0.35);
+}
+
+@keyframes acd-working-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.32), 0 0 10px rgba(56, 189, 248, 0.7);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(56, 189, 248, 0.14), 0 0 14px rgba(56, 189, 248, 0.9);
+    transform: scale(1.06);
+  }
+}
+
+.agent-presence-dot.working {
+  background: #38bdf8;
+  animation: acd-working-pulse 1.6s ease-in-out infinite;
 }
 
 .agent-presence-dot.online {
@@ -1289,8 +1305,9 @@ body {
   border-left: none;
   background: var(--bg-card);
   color: var(--text-muted);
-  font-size: 11px;
-  padding: 0 7px;
+  font-size: 13px;
+  padding: 0 10px;
+  min-height: 34px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -1631,7 +1648,9 @@ body {
   border-bottom-right-radius: 999px;
   background: var(--bg-card);
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 13px;
+  padding: 0 10px;
+  min-height: 34px;
   padding: 2px 8px 2px 6px;
   cursor: pointer;
   display: inline-flex;
@@ -2274,18 +2293,24 @@ body {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 16px;
-  background: rgba(18, 23, 34, 0.7);
+  gap: 10px;
+  padding: 10px 18px;
+  background: rgba(18, 23, 34, 0.78);
   border-bottom: 1px solid var(--border);
-  min-height: 42px;
+  min-height: 54px;
   position: relative;
   flex-wrap: wrap;
 }
 
 .agent-chip-crisp {
-  gap: 7px;
-  padding: 3px 9px;
+  gap: 8px;
+  padding: 6px 13px;
+  min-height: 34px;
+}
+
+.agent-chip-crisp.working {
+  border-color: rgba(56, 189, 248, 0.58) !important;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.22);
 }
 
 .agent-chip-crisp.role-supervisor {
@@ -2298,18 +2323,25 @@ body {
 
 .agent-chip-crisp .agent-name {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
 }
 
 .agent-chip-flag {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 700;
   text-transform: uppercase;
-  padding: 1px 5px;
+  padding: 2px 6px;
   border-radius: 999px;
+}
+
+.agent-chip-flag.working {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  text-transform: none;
 }
 
 .agent-chip-flag.paused {

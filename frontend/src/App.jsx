@@ -138,8 +138,19 @@ function formatUntilShort(iso, nowMs) {
 function getAgentPresence(agent, nowMs, runnerInfo = null) {
   const seenMs = Date.parse(agent?.last_seen_at || "");
   const seenSuffix = Number.isFinite(seenMs) ? ` · seen ${formatDuration(Math.max(0, nowMs - seenMs))} ago` : "";
+  if (agent?.busy) {
+    const startMs = Date.parse(agent.busy_started_at || "");
+    const elapsed = Number.isFinite(startMs) ? ` · ${formatDuration(Math.max(0, nowMs - startMs))}` : "";
+    const target = agent.busy_task_number || (agent.busy_task_id ? `#${agent.busy_task_id}` : "turn");
+    return {
+      status: "working",
+      label: `Working on ${target}${elapsed}${agent.busy_trigger ? ` (${agent.busy_trigger})` : ""}`,
+      elapsed,
+      target,
+    };
+  }
   if (agent?.presence_connected === true) {
-    return { status: "online", label: `Online (live SSE${seenSuffix})` };
+    return { status: "online", label: `Idle / waiting (live SSE${seenSuffix})` };
   }
   if (agent?.presence_state === "offline") {
     return { status: "offline", label: `Offline (disconnected${seenSuffix})` };
@@ -2549,9 +2560,15 @@ function AgentStrip({
   const overflowCount = Math.max(0, sorted.length - MAX_INLINE_AGENTS);
 
   const grouped = {
-    online: sorted.filter((a) => getAgentPresence(a, nowMs, runnerInfoFor(a.name)).status === "online" && !a.paused && a.quota_status !== "exhausted"),
+    online: sorted.filter((a) => {
+      const st = getAgentPresence(a, nowMs, runnerInfoFor(a.name)).status;
+      return (st === "online" || st === "working") && !a.paused && a.quota_status !== "exhausted";
+    }),
     attention: sorted.filter((a) => a.paused || a.quota_status === "exhausted"),
-    offline: sorted.filter((a) => getAgentPresence(a, nowMs, runnerInfoFor(a.name)).status !== "online" && !a.paused && a.quota_status !== "exhausted"),
+    offline: sorted.filter((a) => {
+      const st = getAgentPresence(a, nowMs, runnerInfoFor(a.name)).status;
+      return st !== "online" && st !== "working" && !a.paused && a.quota_status !== "exhausted";
+    }),
   };
 
   const renderPopoverRow = (a) => {
@@ -2649,12 +2666,17 @@ function AgentStrip({
           <div key={a.name} className="agent-chip-group">
             <button
               type="button"
-              className={`agent-chip agent-chip-btn agent-chip-crisp role-${a.role} ${a.paused ? "paused" : ""} ${qStatus === "exhausted" ? "exhausted" : qStatus === "low" ? "quota-low" : ""} ${presence.status === "offline" ? "offline" : ""}`}
+              className={`agent-chip agent-chip-btn agent-chip-crisp role-${a.role} ${presence.status === "working" ? "working" : ""} ${a.paused ? "paused" : ""} ${qStatus === "exhausted" ? "exhausted" : qStatus === "low" ? "quota-low" : ""} ${presence.status === "offline" ? "offline" : ""}`}
               title={tooltip}
               onClick={() => onEditAgent(a)}
             >
               <span className={`agent-presence-dot ${presence.status}`} aria-label={presence.label} />
               <span className="agent-name">{label}</span>
+              {presence.status === "working" && (
+                <span className="agent-chip-flag working">
+                  {presence.target}{presence.elapsed}
+                </span>
+              )}
               {a.paused && <span className="agent-chip-flag paused">paused</span>}
               {qStatus !== "ok" && <span className={`agent-chip-flag ${qStatus}`}>{qStatus}</span>}
               {!a.rules_up_to_date && <span className="agent-sync stale" title="Rules update pending">↻</span>}
@@ -2663,9 +2685,9 @@ function AgentStrip({
               type="button"
               className="agent-dm-btn"
               onClick={() => onOpenConsole(a.name)}
-              title={`Open live console for ${a.name}`}
-              aria-label={`Console for ${a.name}`}
-              style={{ fontFamily: "var(--mono)", fontSize: 10.5 }}
+              title={`Open live console for ${label}`}
+              aria-label={`Console for ${label}`}
+              style={{ fontFamily: "var(--mono)", fontSize: 12 }}
             >
               &gt;_
             </button>

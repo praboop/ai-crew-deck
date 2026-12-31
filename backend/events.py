@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections import deque
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -53,6 +54,7 @@ class EventHub:
         self._presence_counts: dict[str, int] = {}
         self._presence_state: dict[str, str] = {}
         self._presence_grace_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._agent_activity: dict[str, dict[str, Any]] = {}
         self.shutting_down = False
 
     def begin_shutdown(self) -> None:
@@ -84,7 +86,43 @@ class EventHub:
             out["presence_state"] = self._presence_state[name]
         else:
             out["presence_state"] = None
+        act = self._agent_activity.get(name)
+        if act and act.get("busy"):
+            out["busy"] = True
+            out["busy_task_id"] = act.get("task_id")
+            out["busy_task_number"] = act.get("task_number") or ""
+            out["busy_trigger"] = act.get("trigger") or ""
+            out["busy_started_at"] = act.get("started_at")
+        else:
+            out["busy"] = False
+            out["busy_task_id"] = None
+            out["busy_task_number"] = ""
+            out["busy_trigger"] = ""
+            out["busy_started_at"] = None
         return out
+
+    def set_agent_activity(
+        self,
+        name: str,
+        *,
+        busy: bool,
+        task_id: int | None = None,
+        task_number: str = "",
+        trigger: str = "",
+    ) -> dict[str, Any]:
+        clean = name.strip()
+        if not busy:
+            self._agent_activity.pop(clean, None)
+            return {"busy": False}
+        entry = {
+            "busy": True,
+            "task_id": task_id,
+            "task_number": (task_number or "").strip(),
+            "trigger": (trigger or "").strip(),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._agent_activity[clean] = entry
+        return entry
 
     def connect_presence(self, name: str) -> bool:
         """Increment live SSE connection count. Returns True on 0 -> 1 or offline -> online."""
@@ -122,6 +160,7 @@ class EventHub:
         if self._presence_counts.get(name, 0) > 0:
             return False
         self._presence_state[name] = "offline"
+        self._agent_activity.pop(name, None)
         return True
 
     def clear_presence(self, name: str) -> None:
@@ -130,6 +169,7 @@ class EventHub:
             grace.cancel()
         self._presence_counts.pop(name, None)
         self._presence_state.pop(name, None)
+        self._agent_activity.pop(name, None)
 
     # ---- Ephemeral Live Activity (in-memory only, zero DB writes) ----
 

@@ -831,6 +831,31 @@ def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def _report_agent_busy(
+    api_base: str,
+    agent: str,
+    *,
+    busy: bool,
+    task_id: int = 0,
+    task_number: str = "",
+    trigger: str = "",
+) -> None:
+    """Best-effort ephemeral busy/idle signal for the UI AgentStrip (zero DB writes)."""
+    try:
+        httpx.post(
+            f"{api_base}/api/agents/{urllib.parse.quote(agent, safe='')}/state",
+            json={
+                "busy": busy,
+                "task_id": task_id if task_id > 0 else None,
+                "task_number": task_number,
+                "trigger": trigger,
+            },
+            timeout=1.0,
+        )
+    except Exception:
+        pass
+
+
 def invoke_worker_cli(
     args: argparse.Namespace,
     api_base: str,
@@ -838,6 +863,8 @@ def invoke_worker_cli(
     workspace: Path,
     prompt: str,
     extra_env: dict[str, str] | None = None,
+    task_number: str = "",
+    trigger: str = "",
 ) -> tuple[int, bool, list[str]]:
     """Run the configured CLI streaming live output. Returns (returncode, was_interrupted, recent_lines)."""
     needs_file = "{prompt_file}" in args.cmd
@@ -853,6 +880,7 @@ def invoke_worker_cli(
     recent_lines: deque[str] = deque(maxlen=60)
     streamer: _ActivityStreamer | None = None
     proc: subprocess.Popen[str] | None = None
+    reported_busy = False
     try:
         cmd, use_stdin = _substitute_cmd(
             args.cmd, prompt=prompt, workspace=workspace, prompt_file=tmp_path
@@ -876,6 +904,15 @@ def invoke_worker_cli(
             return 127, False, [f"executable '{exe}' not found on PATH"]
 
         log("INFO", f"Launching: {exe} (cwd={workspace})")
+        _report_agent_busy(
+            api_base,
+            args.agent,
+            busy=True,
+            task_id=task_id,
+            task_number=task_number,
+            trigger=trigger,
+        )
+        reported_busy = True
         if task_id > 0:
             streamer = _ActivityStreamer(api_base, task_id)
             streamer.start()
@@ -991,6 +1028,8 @@ def invoke_worker_cli(
             streamer.push(f"[runner] Error: {exc}")
         return 1, False, list(recent_lines) + [str(exc)]
     finally:
+        if reported_busy:
+            _report_agent_busy(api_base, args.agent, busy=False)
         if streamer:
             streamer.stop()
         if tmp_path:
@@ -1424,7 +1463,14 @@ def process_event(
     before_git, before_hashes = _git_dirty_hashes(effective_workspace) if not args.dry_run else ({}, {})
     try:
         rc, interrupted, recent_lines = invoke_worker_cli(
-            args, api_base, task_id, effective_workspace, prompt, extra_env=lease_env or None
+            args,
+            api_base,
+            task_id,
+            effective_workspace,
+            prompt,
+            extra_env=lease_env or None,
+            task_number=task.get("task_number", ""),
+            trigger=trigger_kind,
         )
     finally:
         # Release exclusive leases immediately after CLI exits so nothing stays stuck after a turn.
@@ -1654,7 +1700,13 @@ def _run_supervisor_loop(
             f"— trigger={trigger_kind}" + (f" task=#{task_id}" if task_id > 0 else ""),
         )
         rc, interrupted, recent_lines = invoke_worker_cli(
-            args, api_base, task_id, workspace, prompt
+            args,
+            api_base,
+            task_id,
+            workspace,
+            prompt,
+            task_number=(task_obj or {}).get("task_number", ""),
+            trigger=trigger_kind,
         )
         if not args.dry_run and rc != 0:
             is_quota, quota_line, until_ts, _ = _detect_quota_exhaustion(recent_lines)
