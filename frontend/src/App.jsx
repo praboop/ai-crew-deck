@@ -1929,13 +1929,12 @@ function MetricsModal({ onClose }) {
 function RulesModal({
   rules,
   proposals,
-  settings,
   agents,
   onClose,
   onSaved,
-  onSettingsSaved,
   onProposalUpdated,
   onOpenEvidence,
+  onOpenSettings,
 }) {
   const pendingProposals = useMemo(
     () => (proposals || []).filter((p) => p.status === "pending"),
@@ -1956,16 +1955,10 @@ function RulesModal({
   }));
   const [propDrafts, setPropDrafts] = useState({});
   const [propCats, setPropCats] = useState({});
-  const [maxRounds, setMaxRounds] = useState(settings?.max_review_rounds || 5);
-  const [savingLimit, setSavingLimit] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
-
-  useEffect(() => {
-    setMaxRounds(settings?.max_review_rounds || 5);
-  }, [settings?.max_review_rounds]);
 
   useEffect(() => {
     if (!rules?.scopes) return;
@@ -1978,7 +1971,6 @@ function RulesModal({
 
   const savedContent = rules?.scopes?.[activeScope]?.content || "";
   const isDirty = activeScope !== "proposals" && drafts[activeScope] !== savedContent;
-  const limitDirty = Number(maxRounds) !== Number(settings?.max_review_rounds || 5);
 
   async function handleApproveProposal(p) {
     setSaving(true);
@@ -2015,23 +2007,6 @@ function RulesModal({
       setError(err.message);
     } finally {
       setSaving(false);
-    }
-  }
-
-  async function handleSaveLimit() {
-    const val = Number(maxRounds);
-    if (!Number.isInteger(val) || val < 1 || val > 50 || savingLimit) return;
-    setSavingLimit(true);
-    setError("");
-    setNotice("");
-    try {
-      const updated = await saveSettings({ max_review_rounds: val });
-      onSettingsSaved(updated);
-      setNotice(`Max review rounds updated to ${updated.max_review_rounds}.`);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setSavingLimit(false);
     }
   }
 
@@ -2084,61 +2059,24 @@ function RulesModal({
           <h2>Handshake Protocol Rules</h2>
           <span className="milestone-badge">v{rules?.version || 1}</span>
         </div>
-        <p className="rules-subtitle">
-          Delivered automatically to supervisor and worker agents on handshake (<code>register_agent</code>). Saving bumps the version and wakes waiting agents to reload immediately.
-        </p>
-
-        <div className="settings-bar">
-          <div className="settings-label">
-            <span>Max review rounds</span>
-            <span className="settings-hint">
-              Auto-escalates to human (needs_info) after this many <code>request_changes</code> rounds.
-            </span>
-          </div>
-          <div className="settings-controls">
-            <input
-              type="number"
-              min={1}
-              max={50}
-              value={maxRounds}
-              onChange={(e) => setMaxRounds(e.target.value)}
-              aria-label="Max review rounds"
-            />
+        <p className="rules-subtitle" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+          <span>
+            Delivered automatically to supervisor and worker agents on handshake (<code>register_agent</code>). Saving bumps the version and wakes waiting agents to reload immediately.
+          </span>
+          {onOpenSettings && (
             <button
               type="button"
-              className="btn btn-primary"
-              onClick={handleSaveLimit}
-              disabled={savingLimit || !limitDirty}
-            >
-              {savingLimit ? "Saving..." : "Save"}
-            </button>
-          </div>
-        </div>
-
-        <div className="settings-bar" style={{ marginTop: -4 }}>
-          <div className="settings-label">
-            <span>Auto-activate unblocked DAG tasks</span>
-            <span className="settings-hint">
-              Off by default so the supervisor checks relevance first; when on, downstream tasks jump to <code>todo</code> as soon as all <code>blocked_by</code> tasks finish.
-            </span>
-          </div>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={!!settings?.auto_activate_unblocked}
-              onChange={async (e) => {
-                try {
-                  const updated = await saveSettings({ auto_activate_unblocked: e.target.checked });
-                  onSettingsSaved(updated);
-                  setNotice(`Auto-activate unblocked DAG tasks ${updated.auto_activate_unblocked ? "enabled" : "disabled"}.`);
-                } catch (err) {
-                  setError(err.message);
-                }
+              className="btn-link"
+              onClick={() => {
+                onClose();
+                onOpenSettings("workflow");
               }}
-            />
-            <span>{settings?.auto_activate_unblocked ? "Enabled" : "Manual"}</span>
-          </label>
-        </div>
+              style={{ fontSize: 11.5, whiteSpace: "nowrap" }}
+            >
+              ⚙ Workflow settings →
+            </button>
+          )}
+        </p>
 
         {agents.length > 0 && (
           <div className="rules-agents-row">
@@ -3642,7 +3580,8 @@ function InboxDrawer({
   );
 }
 
-function MaintenanceModal({ board, agents, rules, proposals, docsSynced, settings, onSettingsSaved, onClose, onResetDone }) {
+function MaintenanceModal({ board, agents, rules, proposals, docsSynced, settings, initialTab = "workflow", onSettingsSaved, onClose, onResetDone }) {
+  const [activeTab, setActiveTab] = useState(initialTab || "workflow");
   const [opts, setOpts] = useState({
     tasks: true,
     direct_messages: false,
@@ -3650,6 +3589,10 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
     rules: false,
     settings: false,
   });
+  const [maxRounds, setMaxRounds] = useState(String(settings?.max_review_rounds ?? 5));
+  const [savingWorkflow, setSavingWorkflow] = useState(false);
+  const [workflowNotice, setWorkflowNotice] = useState("");
+  const [workflowError, setWorkflowError] = useState("");
   const [restartMode, setRestartMode] = useState(settings?.runner_shutdown_mode || "graceful");
   const [shutdownTimeout, setShutdownTimeout] = useState(String(settings?.runner_shutdown_timeout_sec ?? 30));
   const [savingRestart, setSavingRestart] = useState(false);
@@ -3661,13 +3604,50 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
+    setMaxRounds(String(settings?.max_review_rounds ?? 5));
+  }, [settings?.max_review_rounds]);
+
+  useEffect(() => {
     setRestartMode(settings?.runner_shutdown_mode || "graceful");
     setShutdownTimeout(String(settings?.runner_shutdown_timeout_sec ?? 30));
   }, [settings?.runner_shutdown_mode, settings?.runner_shutdown_timeout_sec]);
 
+  const limitDirty = Number(maxRounds) !== Number(settings?.max_review_rounds ?? 5);
   const restartDirty =
     restartMode !== (settings?.runner_shutdown_mode || "graceful") ||
     Number(shutdownTimeout) !== Number(settings?.runner_shutdown_timeout_sec ?? 30);
+
+  async function handleSaveLimit() {
+    const val = Number(maxRounds);
+    if (!Number.isInteger(val) || val < 1 || val > 50) {
+      setWorkflowError("Max review rounds must be an integer between 1 and 50.");
+      return;
+    }
+    setSavingWorkflow(true);
+    setWorkflowError("");
+    setWorkflowNotice("");
+    try {
+      const updated = await saveSettings({ max_review_rounds: val });
+      onSettingsSaved?.(updated);
+      setWorkflowNotice(`Max review rounds updated to ${updated.max_review_rounds}.`);
+    } catch (err) {
+      setWorkflowError(err.message);
+    } finally {
+      setSavingWorkflow(false);
+    }
+  }
+
+  async function handleToggleAutoActivate(checked) {
+    setWorkflowError("");
+    setWorkflowNotice("");
+    try {
+      const updated = await saveSettings({ auto_activate_unblocked: checked });
+      onSettingsSaved?.(updated);
+      setWorkflowNotice(`Auto-activate unblocked DAG tasks ${updated.auto_activate_unblocked ? "enabled" : "disabled"}.`);
+    } catch (err) {
+      setWorkflowError(err.message);
+    }
+  }
 
   async function handleSaveRestart() {
     const parsedTimeout = Number(shutdownTimeout);
@@ -3721,166 +3701,270 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
     }
   }
 
+  const navItems = [
+    { id: "workflow", icon: "⚙", title: "Workflow", sub: "Review cap & DAG automation" },
+    { id: "restart", icon: "↻", title: "Restart & Runners", sub: "Stop timeout & detached mode" },
+    { id: "reset", icon: "⚠", title: "Data & Reset", sub: "Selective cleanup · irreversible", danger: true },
+    { id: "about", icon: "ℹ", title: "About", sub: "Version, license & live stats" },
+  ];
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2>About &amp; Maintenance</h2>
-          <span className="milestone-badge">v{APP_VERSION}</span>
+      <div className="modal settings-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="settings-modal-head">
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+            <h2>Settings</h2>
+            <span className="milestone-badge">v{APP_VERSION}</span>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close settings">✕</button>
         </div>
 
-        <div className="about-grid">
-          <span className="about-key">Project</span>
-          <span><strong>AICrewDeck</strong> — One deck to coordinate a crew of AI agents</span>
-          <span className="about-key">License</span>
-          <span>MIT License</span>
-          <span className="about-key">Repository</span>
-          <span>
-            <a className="about-link" href={REPO_URL} target="_blank" rel="noreferrer">
-              {REPO_URL}
-            </a>
-          </span>
-          <span className="about-key">Live State</span>
-          <span style={{ fontFamily: "var(--mono)", fontSize: 12 }}>
-            {board.milestones.length} milestone(s) · {counts.total} task(s) ({counts.done} done) · {agents.length} agent(s) · rules v{rules?.version || 1} · {proposals.length} proposal(s)
-          </span>
-        </div>
+        <div className="settings-split">
+          <nav className="settings-nav" aria-label="Settings sections">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`settings-nav-card ${item.danger ? "danger" : ""} ${activeTab === item.id ? "active" : ""}`}
+                onClick={() => setActiveTab(item.id)}
+              >
+                <span className="settings-nav-title">
+                  <span>{item.icon}</span>
+                  <span>{item.title}</span>
+                </span>
+                <span className="settings-nav-sub">{item.sub}</span>
+              </button>
+            ))}
+          </nav>
 
-        <div className="quota-section">
-          <div className="quota-section-head">
-            <span>Server Restart &amp; Runners</span>
-            <span className="msg-time">Managed runners</span>
-          </div>
-          {restartError && <div className="error-banner">{restartError}</div>}
-          {restartNotice && <p className="rules-status" style={{ margin: "0 0 8px" }}>{restartNotice}</p>}
-          <div className="reset-checks" style={{ marginBottom: 10 }}>
-            <label className="reset-check">
-              <input
-                type="radio"
-                name="runner_shutdown_mode"
-                value="graceful"
-                checked={restartMode === "graceful"}
-                onChange={() => setRestartMode("graceful")}
-              />
-              <span><strong>Graceful checkpoint &amp; stop</strong> — sends stop signal so active runners save an <code>on_hold</code> checkpoint before exiting.</span>
-            </label>
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 8,
-                marginLeft: 24,
-                marginBottom: 4,
-                fontSize: 12,
-                color: restartMode === "detached" ? "var(--text-dim)" : "var(--text-muted)",
-              }}
-            >
-              <span>Graceful timeout (sec):</span>
-              <input
-                type="number"
-                className="settings-input"
-                min={5}
-                max={300}
-                value={shutdownTimeout}
-                disabled={restartMode === "detached"}
-                onChange={(e) => setShutdownTimeout(e.target.value)}
-                style={{ width: 72 }}
-                aria-label="Graceful runner shutdown timeout in seconds"
-              />
-            </label>
-            <label className="reset-check">
-              <input
-                type="radio"
-                name="runner_shutdown_mode"
-                value="detached"
-                checked={restartMode === "detached"}
-                onChange={() => setRestartMode("detached")}
-              />
-              <span><strong>Detached (survive restarts)</strong> — keeps runners alive across <code>uvicorn</code> restarts; they reconnect automatically when the server returns.</span>
-            </label>
-          </div>
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={handleSaveRestart}
-              disabled={savingRestart || !restartDirty}
-            >
-              {savingRestart ? "Saving..." : "Save Restart Mode"}
-            </button>
-          </div>
-        </div>
+          <div className="settings-detail">
+            {activeTab === "workflow" && (
+              <>
+                <div className="settings-detail-head">
+                  <h3>Workflow</h3>
+                  <p>Controls review loop escalation and DAG task unlocking across the board.</p>
+                </div>
+                {workflowError && <div className="error-banner">{workflowError}</div>}
+                {workflowNotice && <p className="rules-status" style={{ margin: 0 }}>{workflowNotice}</p>}
+                <div className="settings-card">
+                  <div className="settings-card-row">
+                    <div className="settings-label">
+                      <span>Max review rounds</span>
+                      <span className="settings-hint">
+                        Auto-escalates to human (<code>needs_info</code>) after this many <code>request_changes</code> rounds.
+                      </span>
+                    </div>
+                    <div className="settings-controls">
+                      <input
+                        type="number"
+                        className="settings-input"
+                        min={1}
+                        max={50}
+                        value={maxRounds}
+                        onChange={(e) => setMaxRounds(e.target.value)}
+                        aria-label="Max review rounds"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={handleSaveLimit}
+                        disabled={savingWorkflow || !limitDirty}
+                      >
+                        {savingWorkflow ? "Saving..." : "Save"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="settings-card">
+                  <div className="settings-card-row">
+                    <div className="settings-label">
+                      <span>Auto-activate unblocked DAG tasks</span>
+                      <span className="settings-hint">
+                        Off by default so the supervisor checks relevance first; when on, downstream tasks jump to <code>todo</code> once all <code>blocked_by</code> tasks finish.
+                      </span>
+                    </div>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", paddingTop: 2 }}>
+                      <input
+                        type="checkbox"
+                        checked={!!settings?.auto_activate_unblocked}
+                        onChange={(e) => handleToggleAutoActivate(e.target.checked)}
+                      />
+                      <span>{settings?.auto_activate_unblocked ? "Enabled" : "Manual"}</span>
+                    </label>
+                  </div>
+                </div>
+              </>
+            )}
 
-        <div className="quota-section">
-          <div className="quota-section-head">
-            <span>Data &amp; Selective Reset</span>
-            <span className="msg-time">Irreversible</span>
-          </div>
+            {activeTab === "restart" && (
+              <>
+                <div className="settings-detail-head">
+                  <h3>Restart &amp; Runners</h3>
+                  <p>Choose how managed runners behave when you stop or restart <code>uvicorn</code>.</p>
+                </div>
+                {restartError && <div className="error-banner">{restartError}</div>}
+                {restartNotice && <p className="rules-status" style={{ margin: 0 }}>{restartNotice}</p>}
+                <div className="settings-card">
+                  <div className="reset-checks" style={{ margin: 0 }}>
+                    <label className="reset-check">
+                      <input
+                        type="radio"
+                        name="runner_shutdown_mode"
+                        value="graceful"
+                        checked={restartMode === "graceful"}
+                        onChange={() => setRestartMode("graceful")}
+                      />
+                      <span><strong>Graceful checkpoint &amp; stop</strong> — sends stop signal so active runners save an <code>on_hold</code> checkpoint before exiting.</span>
+                    </label>
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        marginLeft: 24,
+                        marginBottom: 6,
+                        fontSize: 12,
+                        color: restartMode === "detached" ? "var(--text-dim)" : "var(--text-muted)",
+                      }}
+                    >
+                      <span>Graceful timeout (sec):</span>
+                      <input
+                        type="number"
+                        className="settings-input"
+                        min={5}
+                        max={300}
+                        value={shutdownTimeout}
+                        disabled={restartMode === "detached"}
+                        onChange={(e) => setShutdownTimeout(e.target.value)}
+                        style={{ width: 72 }}
+                        aria-label="Graceful runner shutdown timeout in seconds"
+                      />
+                    </label>
+                    <label className="reset-check">
+                      <input
+                        type="radio"
+                        name="runner_shutdown_mode"
+                        value="detached"
+                        checked={restartMode === "detached"}
+                        onChange={() => setRestartMode("detached")}
+                      />
+                      <span><strong>Detached (survive restarts)</strong> — keeps runners alive across <code>uvicorn</code> restarts; they reconnect automatically when the server returns.</span>
+                    </label>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleSaveRestart}
+                      disabled={savingRestart || !restartDirty}
+                    >
+                      {savingRestart ? "Saving..." : "Save Restart Mode"}
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
 
-          {error && <div className="error-banner">{error}</div>}
-          {notice && <p className="rules-status" style={{ margin: "0 0 8px" }}>{notice}</p>}
+            {activeTab === "reset" && (
+              <>
+                <div className="settings-detail-head">
+                  <h3>Data &amp; Selective Reset</h3>
+                  <p>Permanently clear only the data slices you choose. Custom rules and agent profiles stay safe unless checked.</p>
+                </div>
+                {error && <div className="error-banner">{error}</div>}
+                {notice && <p className="rules-status" style={{ margin: 0 }}>{notice}</p>}
+                <div className="settings-card">
+                  <div className="reset-checks" style={{ margin: 0 }}>
+                    <label className="reset-check">
+                      <input type="checkbox" checked={opts.tasks} onChange={(e) => setOpts({ ...opts, tasks: e.target.checked })} />
+                      <span><strong>Milestones, tasks &amp; messages</strong> (clears task history and threads)</span>
+                    </label>
+                    <label className="reset-check">
+                      <input type="checkbox" checked={opts.direct_messages} onChange={(e) => setOpts({ ...opts, direct_messages: e.target.checked })} />
+                      <span><strong>Direct messages</strong> (clears human ↔ agent notes)</span>
+                    </label>
+                    <label className="reset-check">
+                      <input type="checkbox" checked={opts.agents} onChange={(e) => setOpts({ ...opts, agents: e.target.checked })} />
+                      <span><strong>Agent profiles &amp; registrations</strong> (clears saved model/tier overrides &amp; quota states)</span>
+                    </label>
+                    <label className="reset-check">
+                      <input type="checkbox" checked={opts.rules} onChange={(e) => setOpts({ ...opts, rules: e.target.checked })} />
+                      <span><strong>Protocol rules &amp; proposals</strong> (resets DB rules back to <code>backend/default_rules/*.md</code>)</span>
+                    </label>
+                    <label className="reset-check">
+                      <input type="checkbox" checked={opts.settings} onChange={(e) => setOpts({ ...opts, settings: e.target.checked })} />
+                      <span><strong>Settings</strong> (resets <code>max_review_rounds</code> to 5, restart mode to graceful/30s, and unpauses board)</span>
+                    </label>
+                  </div>
 
-          <div className="reset-checks">
-            <label className="reset-check">
-              <input type="checkbox" checked={opts.tasks} onChange={(e) => setOpts({ ...opts, tasks: e.target.checked })} />
-              <span><strong>Milestones, tasks &amp; messages</strong> (clears task history and threads)</span>
-            </label>
-            <label className="reset-check">
-              <input type="checkbox" checked={opts.direct_messages} onChange={(e) => setOpts({ ...opts, direct_messages: e.target.checked })} />
-              <span><strong>Direct messages</strong> (clears human ↔ agent notes)</span>
-            </label>
-            <label className="reset-check">
-              <input type="checkbox" checked={opts.agents} onChange={(e) => setOpts({ ...opts, agents: e.target.checked })} />
-              <span><strong>Agent profiles &amp; registrations</strong> (clears saved model/tier overrides &amp; quota states)</span>
-            </label>
-            <label className="reset-check">
-              <input type="checkbox" checked={opts.rules} onChange={(e) => setOpts({ ...opts, rules: e.target.checked })} />
-              <span><strong>Protocol rules &amp; proposals</strong> (resets DB rules back to <code>backend/default_rules/*.md</code>)</span>
-            </label>
-            <label className="reset-check">
-              <input type="checkbox" checked={opts.settings} onChange={(e) => setOpts({ ...opts, settings: e.target.checked })} />
-              <span><strong>Settings</strong> (resets <code>max_review_rounds</code> to 5, restart mode to graceful/30s, and unpauses board)</span>
-            </label>
-          </div>
+                  {opts.tasks && counts.total > 0 && unfinished > 0 && (() => {
+                    const parts = [];
+                    if (counts.in_progress > 0) parts.push(`${counts.in_progress} running`);
+                    if (counts.on_hold > 0) parts.push(`${counts.on_hold} on hold`);
+                    if (counts.in_review > 0) parts.push(`${counts.in_review} in review`);
+                    if (counts.changes_requested > 0) parts.push(`${counts.changes_requested} fixing`);
+                    if (counts.needs_info > 0) parts.push(`${counts.needs_info} needs info`);
+                    if (counts.backlog > 0) parts.push(`${counts.backlog} backlog`);
+                    if (counts.todo > 0) parts.push(`${counts.todo} todo`);
+                    return (
+                      <div className="reset-warn">
+                        ⚠ <strong>{unfinished} task(s) are not done</strong>
+                        {parts.length > 0 ? ` (${parts.join(", ")})` : ""}. Ensure project documents are updated before clearing.
+                      </div>
+                    );
+                  })()}
 
-          {opts.tasks && counts.total > 0 && unfinished > 0 && (() => {
-            const parts = [];
-            if (counts.in_progress > 0) parts.push(`${counts.in_progress} running`);
-            if (counts.on_hold > 0) parts.push(`${counts.on_hold} on hold`);
-            if (counts.in_review > 0) parts.push(`${counts.in_review} in review`);
-            if (counts.changes_requested > 0) parts.push(`${counts.changes_requested} fixing`);
-            if (counts.needs_info > 0) parts.push(`${counts.needs_info} needs info`);
-            if (counts.backlog > 0) parts.push(`${counts.backlog} backlog`);
-            if (counts.todo > 0) parts.push(`${counts.todo} todo`);
-            return (
-              <div className="reset-warn">
-                ⚠ <strong>{unfinished} task(s) are not done</strong>
-                {parts.length > 0 ? ` (${parts.join(", ")})` : ""}. Ensure project documents are updated before clearing.
-              </div>
-            );
-          })()}
+                  {opts.tasks && counts.total > 0 && unfinished === 0 && !docsSynced && (
+                    <div className="reset-warn">
+                      ⚠ No supervisor <code>[docs_synced]</code> confirmation was found after milestone completion. Verify project docs/handoffs are updated before clearing.
+                    </div>
+                  )}
 
-          {opts.tasks && counts.total > 0 && unfinished === 0 && !docsSynced && (
-            <div className="reset-warn">
-              ⚠ No supervisor <code>[docs_synced]</code> confirmation was found after milestone completion. Verify project docs/handoffs are updated before clearing.
-            </div>
-          )}
+                  <label className="reset-ack">
+                    <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+                    <span>I confirmed project documents are up to date and understand this permanently clears the selected data.</span>
+                  </label>
 
-          <label className="reset-ack">
-            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
-            <span>I confirmed project documents are up to date and understand this permanently clears the selected data.</span>
-          </label>
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={!anySelected || !ack || busy}
+                      onClick={handleClear}
+                    >
+                      {busy ? "Clearing..." : "Clear Selected Data"}
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
 
-          <div className="modal-actions">
-            <button type="button" className="btn" onClick={onClose}>Close</button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={!anySelected || !ack || busy}
-              onClick={handleClear}
-            >
-              {busy ? "Clearing..." : "Clear Selected Data"}
-            </button>
+            {activeTab === "about" && (
+              <>
+                <div className="settings-detail-head">
+                  <h3>About AICrewDeck</h3>
+                  <p>One deck to coordinate a crew of AI agents.</p>
+                </div>
+                <div className="settings-card">
+                  <div className="about-grid" style={{ marginBottom: 0 }}>
+                    <span className="about-key">Version</span>
+                    <span style={{ fontFamily: "var(--mono)" }}>v{APP_VERSION}</span>
+                    <span className="about-key">License</span>
+                    <span>MIT License</span>
+                    <span className="about-key">Repository</span>
+                    <span>
+                      <a className="about-link" href={REPO_URL} target="_blank" rel="noreferrer">
+                        {REPO_URL}
+                      </a>
+                    </span>
+                    <span className="about-key">Live State</span>
+                    <span style={{ fontFamily: "var(--mono)", fontSize: 12 }}>
+                      {board.milestones.length} milestone(s) · {counts.total} task(s) ({counts.done} done) · {agents.length} agent(s) · rules v{rules?.version || 1} · {proposals.length} proposal(s)
+                    </span>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -4574,6 +4658,7 @@ export default function App() {
   const [showResourcesModal, setShowResourcesModal] = useState(false);
   const [showDagModal, setShowDagModal] = useState(false);
   const [showMaintModal, setShowMaintModal] = useState(false);
+  const [maintInitTab, setMaintInitTab] = useState("workflow");
   const [showInbox, setShowInbox] = useState(false);
   const [inboxInitTab, setInboxInitTab] = useState("attention");
   const [inboxRecipient, setInboxRecipient] = useState("");
@@ -5332,9 +5417,12 @@ export default function App() {
           <button
             type="button"
             className="icon-btn"
-            onClick={() => setShowMaintModal(true)}
-            title="About AICrewDeck & Data Maintenance (Reset)"
-            aria-label="About and Maintenance"
+            onClick={() => {
+            setMaintInitTab("workflow");
+            setShowMaintModal(true);
+          }}
+            title="Settings, About & Data Maintenance"
+            aria-label="Settings, About and Maintenance"
           >
             ⚙
           </button>
@@ -5748,7 +5836,11 @@ export default function App() {
           proposals={proposals}
           docsSynced={docsSynced}
           settings={settings}
-          onSettingsSaved={(updated) => setSettings(updated)}
+          initialTab={maintInitTab}
+          onSettingsSaved={(updated) => {
+            setSettings(updated);
+            loadBoard();
+          }}
           onClose={() => setShowMaintModal(false)}
           onResetDone={() => {
             hydratedActivityRef.current.clear();
@@ -5764,16 +5856,15 @@ export default function App() {
         <RulesModal
           rules={rules}
           proposals={proposals}
-          settings={settings}
           agents={agents}
           onClose={() => setShowRulesModal(false)}
           onSaved={(nextRules, nextAgents) => {
             if (nextRules) setRules(nextRules);
             if (nextAgents) setAgents(nextAgents);
           }}
-          onSettingsSaved={(nextSettings) => {
-            setSettings(nextSettings);
-            loadBoard();
+          onOpenSettings={(tab) => {
+            setMaintInitTab(tab || "workflow");
+            setShowMaintModal(true);
           }}
           onProposalUpdated={(updated) => {
             setProposals((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
