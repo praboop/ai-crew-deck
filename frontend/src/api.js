@@ -81,6 +81,19 @@ export async function fetchWorktrees(milestoneNumber) {
   return res.json();
 }
 
+export async function registerAgent(payload) {
+  const res = await fetch("/api/agents/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to register agent (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function saveAgentProfile(agentName, payload) {
   const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/profile`, {
     method: "PUT",

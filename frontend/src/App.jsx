@@ -16,6 +16,7 @@ import {
   fetchWorktrees,
   markDirectMessagesRead,
   postMessage,
+  registerAgent,
   rejectRuleProposal,
   releaseResource,
   reopenThread,
@@ -3689,7 +3690,61 @@ function MaintenanceModal({
   const [selectedAgentName, setSelectedAgentName] = useState(
     () => initialAgentName || agents[0]?.name || ""
   );
+  const [addingAgent, setAddingAgent] = useState(false);
+  const [newAgent, setNewAgent] = useState({
+    name: "",
+    display_name: "",
+    role: "worker",
+    model: "",
+    tier: "",
+    capabilities: "",
+    notes: "",
+  });
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  const [newAgentError, setNewAgentError] = useState("");
   const [expandRunnerOnce, setExpandRunnerOnce] = useState(!!autoExpandRunner);
+
+  async function handleCreateAgent(e) {
+    e.preventDefault();
+    const cleanName = newAgent.name.trim().replace(/\s+/g, "-");
+    if (!cleanName) {
+      setNewAgentError("Agent ID is required.");
+      return;
+    }
+    setCreatingAgent(true);
+    setNewAgentError("");
+    try {
+      const reg = await registerAgent({
+        name: cleanName,
+        role: newAgent.role,
+        model: newAgent.model.trim() || undefined,
+        tier: newAgent.tier || undefined,
+        capabilities: newAgent.capabilities.trim() || undefined,
+        notes: newAgent.notes.trim() || undefined,
+        consume_direct: false,
+      });
+      let created = reg.agent;
+      if (newAgent.display_name.trim()) {
+        try {
+          const prof = await saveAgentProfile(cleanName, {
+            display_name: newAgent.display_name.trim(),
+          });
+          if (prof.agent) created = prof.agent;
+        } catch {
+          // Older backend without display_name; still register cleanly.
+        }
+      }
+      onAgentSaved?.(created);
+      setNewAgent({ name: "", display_name: "", role: "worker", model: "", tier: "", capabilities: "", notes: "" });
+      setAddingAgent(false);
+      setSelectedAgentName(created.name);
+      setExpandRunnerOnce(true);
+    } catch (err) {
+      setNewAgentError(err.message);
+    } finally {
+      setCreatingAgent(false);
+    }
+  }
   const [opts, setOpts] = useState({
     tasks: true,
     direct_messages: false,
@@ -3885,36 +3940,161 @@ function MaintenanceModal({
               <>
                 <div className="settings-detail-head">
                   <h3>Agents</h3>
-                  <p>Configure display names, model/tier profiles, runner launch commands, and quota overrides.</p>
+                  <p>Add new agents or configure display names, profiles, runner launch commands, and quotas.</p>
                 </div>
-                {sortedAgents.length === 0 ? (
-                  <p className="rules-subtitle" style={{ margin: 0 }}>No agents registered yet.</p>
-                ) : (
-                  <>
-                    <div className="settings-agent-tabs">
-                      {sortedAgents.map((a) => (
-                        <button
-                          key={a.name}
-                          type="button"
-                          className={`settings-agent-tab ${activeAgentObj?.name === a.name ? "active" : ""}`}
-                          onClick={() => {
-                            setSelectedAgentName(a.name);
-                            setExpandRunnerOnce(false);
-                          }}
-                        >
-                          <span className={`agent-role ${a.role}`}>{a.role === "supervisor" ? "sup" : "wrk"}</span>
-                          <span>{agentLabel(a)}</span>
-                        </button>
-                      ))}
-                    </div>
-                    {activeAgentObj && (
+                <div className="settings-agents-split">
+                  <div className="settings-agents-list">
+                    <button
+                      type="button"
+                      className={`btn ${addingAgent ? "btn-primary" : ""}`}
+                      style={{ width: "100%", justifyContent: "center" }}
+                      onClick={() => {
+                        setAddingAgent(true);
+                        setNewAgentError("");
+                      }}
+                    >
+                      + Add Agent
+                    </button>
+                    {sortedAgents.length === 0 ? (
+                      <p className="rules-subtitle" style={{ margin: "6px 2px", fontSize: 11.5 }}>
+                        No agents registered yet.
+                      </p>
+                    ) : (
+                      sortedAgents.map((a) => {
+                        const isSelected = !addingAgent && activeAgentObj?.name === a.name;
+                        const qStatus = a.quota_status || "ok";
+                        return (
+                          <button
+                            key={a.name}
+                            type="button"
+                            className={`settings-agent-row ${isSelected ? "active" : ""}`}
+                            onClick={() => {
+                              setAddingAgent(false);
+                              setSelectedAgentName(a.name);
+                              setExpandRunnerOnce(false);
+                            }}
+                          >
+                            <span className="settings-agent-row-top">
+                              <span className="settings-agent-row-name" title={a.name}>
+                                {agentLabel(a)}
+                              </span>
+                              <span className={`agent-role ${a.role}`}>{a.role === "supervisor" ? "sup" : "wrk"}</span>
+                            </span>
+                            <span className="settings-agent-row-sub">
+                              <span>{a.display_name && a.display_name !== a.name ? a.name : (a.tier || "default")}</span>
+                              {a.paused && <span style={{ color: "var(--waiting)" }}>paused</span>}
+                              {qStatus !== "ok" && <span style={{ color: qStatus === "exhausted" ? "#f87171" : "var(--waiting)" }}>{qStatus}</span>}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div>
+                    {addingAgent ? (
+                      <form onSubmit={handleCreateAgent} className="settings-card">
+                        <div className="modal-header" style={{ marginBottom: 4 }}>
+                          <h2 style={{ fontSize: 15 }}>Add New Agent</h2>
+                        </div>
+                        <p className="rules-subtitle" style={{ margin: 0 }}>
+                          Registers the agent on the board so you can immediately configure its runner launch command and start it.
+                        </p>
+                        {newAgentError && <div className="error-banner">{newAgentError}</div>}
+                        <div className="form-grid">
+                          <div className="form-field">
+                            <label>Agent ID (slug)</label>
+                            <input
+                              type="text"
+                              required
+                              value={newAgent.name}
+                              onChange={(e) => setNewAgent({ ...newAgent, name: e.target.value })}
+                              placeholder="e.g. worker-3 or standby-sup"
+                            />
+                          </div>
+                          <div className="form-field">
+                            <label>Role</label>
+                            <select
+                              value={newAgent.role}
+                              onChange={(e) => setNewAgent({ ...newAgent, role: e.target.value })}
+                              style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)", padding: "7px 10px", borderRadius: "6px" }}
+                            >
+                              <option value="worker">worker</option>
+                              <option value="supervisor">supervisor</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="form-field">
+                          <label>Display Name (optional UI label)</label>
+                          <input
+                            type="text"
+                            maxLength={60}
+                            value={newAgent.display_name}
+                            onChange={(e) => setNewAgent({ ...newAgent, display_name: e.target.value })}
+                            placeholder="e.g. Backup Supervisor"
+                          />
+                        </div>
+                        <div className="form-grid">
+                          <div className="form-field">
+                            <label>Model (optional)</label>
+                            <input
+                              type="text"
+                              value={newAgent.model}
+                              onChange={(e) => setNewAgent({ ...newAgent, model: e.target.value })}
+                              placeholder="e.g. model-id"
+                            />
+                          </div>
+                          <div className="form-field">
+                            <label>Tier (optional)</label>
+                            <select
+                              value={newAgent.tier}
+                              onChange={(e) => setNewAgent({ ...newAgent, tier: e.target.value })}
+                              style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)", padding: "7px 10px", borderRadius: "6px" }}
+                            >
+                              <option value="">unset</option>
+                              <option value="fast">fast</option>
+                              <option value="balanced">balanced</option>
+                              <option value="high">high</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="form-field">
+                          <label>Capabilities (comma-separated, optional)</label>
+                          <input
+                            type="text"
+                            value={newAgent.capabilities}
+                            onChange={(e) => setNewAgent({ ...newAgent, capabilities: e.target.value })}
+                            placeholder="e.g. backend, tests, docs"
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label>Notes (optional)</label>
+                          <input
+                            type="text"
+                            value={newAgent.notes}
+                            onChange={(e) => setNewAgent({ ...newAgent, notes: e.target.value })}
+                            placeholder="e.g. Best for fast, well-scoped tasks"
+                          />
+                        </div>
+                        <div className="modal-actions" style={{ marginTop: 6, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                          {sortedAgents.length > 0 && (
+                            <button type="button" className="btn" onClick={() => setAddingAgent(false)}>
+                              Cancel
+                            </button>
+                          )}
+                          <button type="submit" className="btn btn-primary" disabled={creatingAgent || !newAgent.name.trim()}>
+                            {creatingAgent ? "Adding..." : "Add Agent"}
+                          </button>
+                        </div>
+                      </form>
+                    ) : activeAgentObj ? (
                       <div className="settings-card">
                         <AgentProfileModal
                           key={activeAgentObj.name}
                           agent={activeAgentObj}
                           runnerConfig={runnerConfigs.find((rc) => rc.agent_name === activeAgentObj.name) || null}
                           runnerStatus={runnerStatuses[activeAgentObj.name] || null}
-                          autoExpandRunner={expandRunnerOnce && activeAgentObj.name === initialAgentName}
+                          autoExpandRunner={expandRunnerOnce && (activeAgentObj.name === initialAgentName || activeAgentObj.name === selectedAgentName)}
                           embedded
                           onClose={onClose}
                           onSaved={onAgentSaved}
@@ -3924,9 +4104,11 @@ function MaintenanceModal({
                           onOpenConsole={onOpenConsole}
                         />
                       </div>
+                    ) : (
+                      <p className="rules-subtitle" style={{ margin: 0 }}>Click <strong>+ Add Agent</strong> to register your first agent.</p>
                     )}
-                  </>
-                )}
+                  </div>
+                </div>
               </>
             )}
 
@@ -6176,7 +6358,10 @@ export default function App() {
           onOpenEvidence={openEvidenceTask}
           onResourcesUpdated={setResources}
           onAgentSaved={(updated) => {
-            setAgents((prev) => prev.map((a) => (a.name === updated.name ? updated : a)));
+            setAgents((prev) => {
+              const exists = prev.some((a) => a.name === updated.name);
+              return exists ? prev.map((a) => (a.name === updated.name ? updated : a)) : [...prev, updated];
+            });
             setEditingAgent((cur) => (cur && cur.name === updated.name ? updated : cur));
           }}
           onAgentRemoved={(removedName) => {
