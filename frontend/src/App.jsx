@@ -3847,6 +3847,7 @@ function MaintenanceModal({
     settings: false,
   });
   const [maxRounds, setMaxRounds] = useState(String(settings?.max_review_rounds ?? 5));
+  const [maxConsultRounds, setMaxConsultRounds] = useState(String(settings?.max_consult_rounds ?? 3));
   const [savingWorkflow, setSavingWorkflow] = useState(false);
   const [workflowNotice, setWorkflowNotice] = useState("");
   const [workflowError, setWorkflowError] = useState("");
@@ -3865,11 +3866,40 @@ function MaintenanceModal({
   }, [settings?.max_review_rounds]);
 
   useEffect(() => {
+    setMaxConsultRounds(String(settings?.max_consult_rounds ?? 3));
+  }, [settings?.max_consult_rounds]);
+
+  useEffect(() => {
     setRestartMode(settings?.runner_shutdown_mode || "graceful");
     setShutdownTimeout(String(settings?.runner_shutdown_timeout_sec ?? 30));
   }, [settings?.runner_shutdown_mode, settings?.runner_shutdown_timeout_sec]);
 
   const limitDirty = Number(maxRounds) !== Number(settings?.max_review_rounds ?? 5);
+  const consultRoundsDirty = Number(maxConsultRounds) !== Number(settings?.max_consult_rounds ?? 3);
+
+  async function handleSaveConsultRounds() {
+    const val = Number(maxConsultRounds);
+    if (!Number.isInteger(val) || val < 1 || val > 10) {
+      setWorkflowError("Max clarification rounds must be an integer between 1 and 10.");
+      return;
+    }
+    setSavingWorkflow(true);
+    setWorkflowError("");
+    setWorkflowNotice("");
+    try {
+      const updated = await saveSettings({ max_consult_rounds: val });
+      if (!("max_consult_rounds" in updated)) {
+        setWorkflowError("Running backend is outdated — restart uvicorn to save max consult rounds.");
+        return;
+      }
+      onSettingsSaved?.(updated);
+      setWorkflowNotice(`Max consult clarification rounds updated to ${updated.max_consult_rounds}.`);
+    } catch (err) {
+      setWorkflowError(err.message);
+    } finally {
+      setSavingWorkflow(false);
+    }
+  }
   const restartDirty =
     restartMode !== (settings?.runner_shutdown_mode || "graceful") ||
     Number(shutdownTimeout) !== Number(settings?.runner_shutdown_timeout_sec ?? 30);
@@ -4308,7 +4338,7 @@ function MaintenanceModal({
                     <div className="settings-label">
                       <span>High-model collaboration (consults)</span>
                       <span className="settings-hint">
-                        On by default. Encourages supervisors to request a 1-shot read-only second opinion from another available <code>high</code>-tier / supervisor model on <strong>milestone story/DAG breakdown</strong> and <strong>complex diagnosis</strong>. Skips silently when no peer is available.
+                        On by default. Encourages supervisors to consult another available <code>high</code>-tier / supervisor model on <strong>milestone story/DAG breakdown</strong> and <strong>complex diagnosis</strong> (read-only advisory). Skips silently when no peer is available.
                       </span>
                     </div>
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", paddingTop: 2 }}>
@@ -4319,6 +4349,41 @@ function MaintenanceModal({
                       />
                       <span>{settings?.cross_model_consult_enabled !== false ? "Enabled" : "Off"}</span>
                     </label>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      marginLeft: 12,
+                      paddingTop: 6,
+                      borderTop: "1px solid var(--border)",
+                      fontSize: 12,
+                      color: settings?.cross_model_consult_enabled === false ? "var(--text-dim)" : "var(--text-muted)",
+                    }}
+                  >
+                    <span>Max clarification rounds (1–10):</span>
+                    <div className="settings-controls">
+                      <input
+                        type="number"
+                        className="settings-input"
+                        min={1}
+                        max={10}
+                        value={maxConsultRounds}
+                        disabled={settings?.cross_model_consult_enabled === false}
+                        onChange={(e) => setMaxConsultRounds(e.target.value)}
+                        aria-label="Max consult clarification rounds"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={handleSaveConsultRounds}
+                        disabled={savingWorkflow || settings?.cross_model_consult_enabled === false || !consultRoundsDirty}
+                      >
+                        {savingWorkflow ? "Saving..." : "Save"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </>

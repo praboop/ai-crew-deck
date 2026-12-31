@@ -581,7 +581,13 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "High-model collaboration" not in sup_row["content"] and "Solo-fix & context hygiene rule" in sup_row["content"]:
+            if sup_row and "max_consult_rounds" not in sup_row["content"] and "High-model collaboration" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                conn.execute(
+                    "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
+                    (DEFAULT_RULES["supervisor"], next_v, now),
+                )
+            elif sup_row and "High-model collaboration" not in sup_row["content"] and "Solo-fix & context hygiene rule" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 conn.execute(
                     "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
@@ -987,6 +993,20 @@ def _get_runner_shutdown_timeout_conn(conn: sqlite3.Connection) -> int:
     return 30
 
 
+def _get_max_consult_rounds_conn(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'max_consult_rounds'"
+    ).fetchone()
+    if row and row["value"]:
+        try:
+            n = int(row["value"])
+            if 1 <= n <= 10:
+                return n
+        except ValueError:
+            pass
+    return 3
+
+
 def get_settings() -> dict[str, Any]:
     with get_conn() as conn:
         return {
@@ -994,6 +1014,7 @@ def get_settings() -> dict[str, Any]:
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
             "cross_model_consult_enabled": _get_bool_setting(conn, "cross_model_consult_enabled", True),
+            "max_consult_rounds": _get_max_consult_rounds_conn(conn),
             "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
             "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
@@ -1010,6 +1031,7 @@ def update_settings(
     board_paused: bool | None = None,
     auto_activate_unblocked: bool | None = None,
     cross_model_consult_enabled: bool | None = None,
+    max_consult_rounds: int | None = None,
     runner_shutdown_mode: str | None = None,
     runner_shutdown_timeout_sec: int | None = None,
 ) -> dict[str, Any]:
@@ -1061,6 +1083,19 @@ def update_settings(
                 """,
                 ("1" if cross_model_consult_enabled else "0", now),
             )
+        if max_consult_rounds is not None:
+            if max_consult_rounds < 1 or max_consult_rounds > 10:
+                raise ValueError("max_consult_rounds must be between 1 and 10.")
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('max_consult_rounds', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (str(int(max_consult_rounds)), now),
+            )
         if runner_shutdown_mode is not None:
             mode = runner_shutdown_mode.strip().lower()
             if mode not in ("graceful", "detached"):
@@ -1093,6 +1128,7 @@ def update_settings(
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
             "cross_model_consult_enabled": _get_bool_setting(conn, "cross_model_consult_enabled", True),
+            "max_consult_rounds": _get_max_consult_rounds_conn(conn),
             "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
             "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
@@ -3070,6 +3106,7 @@ def get_board() -> dict[str, Any]:
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
             "cross_model_consult_enabled": _get_bool_setting(conn, "cross_model_consult_enabled", True),
+            "max_consult_rounds": _get_max_consult_rounds_conn(conn),
             "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
             "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
@@ -3492,6 +3529,14 @@ def reset_board(
                 INSERT INTO settings (key, value, updated_at)
                 VALUES ('cross_model_consult_enabled', '1', ?)
                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('max_consult_rounds', '3', ?)
+                ON CONFLICT(key) DO UPDATE SET value = '3', updated_at = excluded.updated_at
                 """,
                 (now,),
             )

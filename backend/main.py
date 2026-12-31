@@ -704,6 +704,7 @@ class SettingsUpdateRequest(BaseModel):
     board_paused: bool | None = None
     auto_activate_unblocked: bool | None = None
     cross_model_consult_enabled: bool | None = None
+    max_consult_rounds: int | None = Field(None, ge=1, le=10)
     runner_shutdown_mode: Literal["graceful", "detached"] | None = None
     runner_shutdown_timeout_sec: int | None = Field(None, ge=5, le=300)
 
@@ -989,6 +990,7 @@ def update_settings(payload: SettingsUpdateRequest):
             board_paused=payload.board_paused,
             auto_activate_unblocked=payload.auto_activate_unblocked,
             cross_model_consult_enabled=payload.cross_model_consult_enabled,
+            max_consult_rounds=payload.max_consult_rounds,
             runner_shutdown_mode=payload.runner_shutdown_mode,
             runner_shutdown_timeout_sec=payload.runner_shutdown_timeout_sec,
         )
