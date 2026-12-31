@@ -3683,6 +3683,10 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
         runner_shutdown_mode: restartMode,
         runner_shutdown_timeout_sec: parsedTimeout,
       });
+      if (!("runner_shutdown_mode" in updated) || !("runner_shutdown_timeout_sec" in updated)) {
+        setRestartError("Running backend is outdated — restart uvicorn to enable runner restart settings.");
+        return;
+      }
       onSettingsSaved?.(updated);
       setRestartNotice(
         updated.runner_shutdown_mode === "detached"
@@ -5743,8 +5747,8 @@ export default function App() {
           rules={rules}
           proposals={proposals}
           docsSynced={docsSynced}
-          settings={board.settings}
-          onSettingsSaved={(updated) => setBoard((prev) => ({ ...prev, settings: updated }))}
+          settings={settings}
+          onSettingsSaved={(updated) => setSettings(updated)}
           onClose={() => setShowMaintModal(false)}
           onResetDone={() => {
             hydratedActivityRef.current.clear();
