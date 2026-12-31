@@ -2712,6 +2712,86 @@ body {
   background: rgba(52, 211, 153, 0.11);
 }
 
+.rail-group-btn {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.rail-group-btn:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.rail-group-btn.active {
+  border-color: rgba(56, 189, 248, 0.32);
+  background: rgba(56, 189, 248, 0.08);
+  color: var(--text);
+}
+
+.rail-group-btn.active:hover {
+  background: rgba(56, 189, 248, 0.13);
+}
+
+.rail-group-btn.queued {
+  border-color: rgba(148, 163, 184, 0.22);
+  background: rgba(148, 163, 184, 0.05);
+  color: var(--text-muted);
+}
+
+.rail-group-btn.queued:hover {
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.rail-group-btn.done {
+  border-color: rgba(52, 211, 153, 0.28);
+  background: rgba(52, 211, 153, 0.06);
+  color: var(--done);
+}
+
+.rail-group-btn.done:hover {
+  background: rgba(52, 211, 153, 0.11);
+}
+
+.rail-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rail-group-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--running);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+}
+
+.rail-complete-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.04);
+  color: var(--done);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
 .rail-dot {
   width: 7px;
   height: 7px;

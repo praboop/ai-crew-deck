@@ -4453,6 +4453,8 @@ export default function App() {
   const [groupMode, setGroupMode] = useState(initialPrefs.groupMode || "status"); // "status" | "milestone"
   const [viewMode, setViewMode] = useState(initialPrefs.viewMode || "single"); // "single" | "grid"
   const [selectedTaskId, setSelectedTaskId] = useState(initialPrefs.selectedTaskId ?? null);
+  const [activeOpen, setActiveOpen] = useState(true);
+  const [upNextOpen, setUpNextOpen] = useState(true);
   const [completedOpen, setCompletedOpen] = useState(!!initialPrefs.completedOpen);
   const [collapsedMsDone, setCollapsedMsDone] = useState({});
 
@@ -5357,21 +5359,64 @@ export default function App() {
               </p>
             ) : effectiveGroupMode === "status" ? (
               <>
+                {activeTasks.length === 0 && upNextTasks.length === 0 && completedTasks.length > 0 && (
+                  <div className="rail-complete-banner">
+                    <span>✓</span>
+                    <span>
+                      {scopedCounts.failed > 0
+                        ? `All ${scopedCounts.total} tasks closed (${scopedCounts.done} done, ${scopedCounts.failed} failed)`
+                        : `All ${scopedCounts.total} board tasks complete`}
+                    </span>
+                  </div>
+                )}
+
                 {activeTasks.length > 0 && (
                   <div>
-                    <div className="rail-section-head">
-                      <span>Active Now ({activeTasks.length})</span>
-                    </div>
-                    <div className="rail-list">{activeTasks.map((t) => renderRailCard(t, false))}</div>
+                    <button
+                      type="button"
+                      className="rail-group-btn active"
+                      onClick={() => setActiveOpen((v) => !v)}
+                    >
+                      <span className="rail-group-label">
+                        <span>{activeOpen ? "▾" : "▸"}</span>
+                        <span className="rail-group-dot" />
+                        <span>Active Now ({activeTasks.length})</span>
+                      </span>
+                      <span className="msg-time" style={{ color: "var(--running)" }}>
+                        {(() => {
+                          const needsInfo = activeTasks.filter((t) => t.status === "needs_info").length;
+                          const inReview = activeTasks.filter((t) => t.status === "in_review").length;
+                          if (needsInfo > 0) return `${needsInfo} needs info`;
+                          if (inReview > 0) return `${inReview} in review`;
+                          return "live";
+                        })()}
+                      </span>
+                    </button>
+                    {activeOpen && (
+                      <div className="rail-list" style={{ marginTop: 6 }}>
+                        {activeTasks.map((t) => renderRailCard(t, false))}
+                      </div>
+                    )}
                   </div>
                 )}
 
                 {upNextTasks.length > 0 && (
                   <div>
-                    <div className="rail-section-head">
-                      <span>Up Next ({upNextTasks.length})</span>
-                    </div>
-                    <div className="rail-list">{upNextTasks.map((t) => renderRailCard(t, true))}</div>
+                    <button
+                      type="button"
+                      className="rail-group-btn queued"
+                      onClick={() => setUpNextOpen((v) => !v)}
+                    >
+                      <span className="rail-group-label">
+                        <span>{upNextOpen ? "▾" : "▸"}</span>
+                        <span>Up Next ({upNextTasks.length})</span>
+                      </span>
+                    </button>
+                    {upNextOpen && (
+                      <div className="rail-list" style={{ marginTop: 6 }}>
+                        {upNextTasks.map((t) => renderRailCard(t, true))}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -5379,10 +5424,13 @@ export default function App() {
                   <div>
                     <button
                       type="button"
-                      className="completed-summary-btn"
+                      className="rail-group-btn done"
                       onClick={() => setCompletedOpen((v) => !v)}
                     >
-                      <span>{completedOpen ? "▾" : "▸"} Completed ({completedTasks.length})</span>
+                      <span className="rail-group-label">
+                        <span>{completedOpen ? "▾" : "▸"}</span>
+                        <span>Completed ({completedTasks.length})</span>
+                      </span>
                       <span className="msg-time" style={{ color: "var(--done)" }}>{scopedPct}%</span>
                     </button>
                     {completedOpen && (
