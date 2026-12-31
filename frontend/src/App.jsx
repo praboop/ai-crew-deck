@@ -4442,7 +4442,14 @@ export default function App() {
   const hydratedActivityRef = useRef(new Set());
   const [conn, setConn] = useState("connecting");
 
-  const [selectedMilestone, setSelectedMilestone] = useState(initialPrefs.selectedMilestone ?? "all");
+  const [selectedMilestone, setSelectedMilestone] = useState(
+    initialPrefs.selectedMilestone && initialPrefs.selectedMilestone !== "all"
+      ? String(initialPrefs.selectedMilestone)
+      : initialPrefs.selectedMilestoneExplicit
+      ? "all"
+      : null
+  );
+  const [selectedMilestoneExplicit, setSelectedMilestoneExplicit] = useState(!!initialPrefs.selectedMilestoneExplicit);
   const [groupMode, setGroupMode] = useState(initialPrefs.groupMode || "status"); // "status" | "milestone"
   const [viewMode, setViewMode] = useState(initialPrefs.viewMode || "single"); // "single" | "grid"
   const [selectedTaskId, setSelectedTaskId] = useState(initialPrefs.selectedTaskId ?? null);
@@ -4471,8 +4478,8 @@ export default function App() {
   const [togglingAgentPause, setTogglingAgentPause] = useState({});
 
   useEffect(() => {
-    saveUiPrefs({ selectedMilestone, groupMode, viewMode, selectedTaskId, completedOpen });
-  }, [selectedMilestone, groupMode, viewMode, selectedTaskId, completedOpen]);
+    saveUiPrefs({ selectedMilestone, selectedMilestoneExplicit, groupMode, viewMode, selectedTaskId, completedOpen });
+  }, [selectedMilestone, selectedMilestoneExplicit, groupMode, viewMode, selectedTaskId, completedOpen]);
 
   const allTasks = useMemo(
     () => board.milestones.flatMap((ms) => ms.tasks),
@@ -4700,11 +4707,35 @@ export default function App() {
     return unsubscribe;
   }, [loadBoard, pushToast]);
 
+  // Default to the active milestone (highest-numbered with unfinished tasks, else latest)
+  // unless the operator explicitly selected "all" or an existing milestone.
+  useEffect(() => {
+    if (board.milestones.length === 0) return;
+    if (selectedMilestone === "all" && selectedMilestoneExplicit) return;
+    if (
+      selectedMilestone &&
+      selectedMilestone !== "all" &&
+      board.milestones.some((ms) => String(ms.number) === String(selectedMilestone))
+    ) {
+      return;
+    }
+    const sorted = [...board.milestones].sort((a, b) => a.number - b.number);
+    const activeMs = [...sorted]
+      .reverse()
+      .find((ms) => ms.tasks.some((t) => t.status !== "done" && t.status !== "failed"));
+    const preferred = activeMs || sorted[sorted.length - 1];
+    if (preferred) setSelectedMilestone(String(preferred.number));
+  }, [board.milestones, selectedMilestone, selectedMilestoneExplicit]);
+
   // Filter tasks by selected milestone
+  const effectiveMilestone = selectedMilestone ?? "all";
+  const showGroupToggle = effectiveMilestone === "all" && board.milestones.length > 1;
+  const effectiveGroupMode = showGroupToggle ? groupMode : "status";
+
   const scopedMilestones = useMemo(() => {
-    if (selectedMilestone === "all") return board.milestones;
-    return board.milestones.filter((ms) => String(ms.number) === String(selectedMilestone));
-  }, [board.milestones, selectedMilestone]);
+    if (effectiveMilestone === "all") return board.milestones;
+    return board.milestones.filter((ms) => String(ms.number) === String(effectiveMilestone));
+  }, [board.milestones, effectiveMilestone]);
 
   const scopedTasks = useMemo(
     () => scopedMilestones.flatMap((ms) => ms.tasks),
@@ -5006,11 +5037,11 @@ export default function App() {
   );
 
   const selectedMsObj = useMemo(() => {
-    if (selectedMilestone !== "all") {
-      return board.milestones.find((m) => String(m.number) === String(selectedMilestone)) || null;
+    if (effectiveMilestone !== "all") {
+      return board.milestones.find((m) => String(m.number) === String(effectiveMilestone)) || null;
     }
     return board.milestones[board.milestones.length - 1] || null;
-  }, [board.milestones, selectedMilestone]);
+  }, [board.milestones, effectiveMilestone]);
 
   const renderRailCard = (t, compact = false) => {
     const isSel = viewMode === "single" && t.id === selectedTaskId;
@@ -5256,16 +5287,27 @@ export default function App() {
             <div className="rail-row">
               <select
                 className="rail-select"
-                value={selectedMilestone}
-                onChange={(e) => setSelectedMilestone(e.target.value)}
+                value={effectiveMilestone}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedMilestone(val);
+                  setSelectedMilestoneExplicit(val === "all");
+                }}
                 aria-label="Filter by milestone"
               >
-                <option value="all">All Milestones ({board.counts.total})</option>
-                {board.milestones.map((ms) => (
-                  <option key={ms.id} value={String(ms.number)}>
-                    M{ms.number}: {ms.title}
-                  </option>
-                ))}
+                <option value="all">
+                  All Tasks ({board.counts.total} · {board.milestones.length} {board.milestones.length === 1 ? "milestone" : "milestones"})
+                </option>
+                {board.milestones.map((ms) => {
+                  const msDone = ms.tasks.filter((t) => t.status === "done").length;
+                  const msTotal = ms.tasks.length;
+                  const doneMark = msTotal > 0 && msDone === msTotal ? " ✓" : "";
+                  return (
+                    <option key={ms.id} value={String(ms.number)}>
+                      M{ms.number}: {ms.title} ({msDone}/{msTotal}{doneMark})
+                    </option>
+                  );
+                })}
               </select>
               {scopedTasks.length > 0 && (
                 <button
@@ -5293,16 +5335,18 @@ export default function App() {
                 <div className="progress-track">
                   <div className="progress-fill" style={{ width: `${scopedPct}%` }} />
                 </div>
-                <span>{scopedCounts.done}/{scopedCounts.total} done</span>
+                <span>{scopedCounts.done}/{scopedCounts.total} tasks</span>
               </div>
-              <div className="seg-toggle" role="tablist" aria-label="Grouping mode">
-                <button type="button" className={groupMode === "status" ? "active" : ""} onClick={() => setGroupMode("status")}>
-                  Status
-                </button>
-                <button type="button" className={groupMode === "milestone" ? "active" : ""} onClick={() => setGroupMode("milestone")}>
-                  Milestone
-                </button>
-              </div>
+              {showGroupToggle && (
+                <div className="seg-toggle" role="tablist" aria-label="Grouping mode">
+                  <button type="button" className={groupMode === "status" ? "active" : ""} onClick={() => setGroupMode("status")}>
+                    Status
+                  </button>
+                  <button type="button" className={groupMode === "milestone" ? "active" : ""} onClick={() => setGroupMode("milestone")}>
+                    Milestone
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -5311,7 +5355,7 @@ export default function App() {
               <p className="rules-subtitle" style={{ margin: "12px 4px" }}>
                 No tasks yet. Create one or connect your supervisor agent.
               </p>
-            ) : groupMode === "status" ? (
+            ) : effectiveGroupMode === "status" ? (
               <>
                 {activeTasks.length > 0 && (
                   <div>
@@ -5590,7 +5634,7 @@ export default function App() {
 
       {showDagModal && (
         <DagModal
-          milestone={selectedMilestone !== "all" ? selectedMsObj : null}
+          milestone={effectiveMilestone !== "all" ? selectedMsObj : null}
           tasks={scopedTasks}
           onClose={() => setShowDagModal(false)}
           onSelectTask={(id) => {
