@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import os
 import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1116,6 +1118,23 @@ def _wait_while_agent_paused(client: httpx.Client, agent_name: str) -> bool:
     return True
 
 
+def _write_pending_checkpoint_fallback(
+    api_base: str,
+    payload: dict[str, Any],
+) -> None:
+    """Persist an on_hold checkpoint to temp storage when the server is unreachable during teardown."""
+    try:
+        agent = str(payload.get("agent") or "worker")
+        digest = hashlib.sha256(f"{api_base}|{agent}".encode("utf-8")).hexdigest()[:16]
+        target = Path(tempfile.gettempdir()) / f"aicrewdeck_pending_checkpoint_{digest}.json"
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+        log("INFO", f"Saved fallback checkpoint file for task #{payload.get('task_id')}: {target.name}")
+    except Exception as exc:
+        log("WARN", f"Failed writing fallback checkpoint file: {exc}")
+
+
 def _save_auto_checkpoint(
     client: httpx.Client,
     *,
@@ -1131,17 +1150,18 @@ def _save_auto_checkpoint(
     after_git, after_hashes = _git_dirty_hashes(workspace)
     changed_files = _diff_changed_files(before_git, after_git, before_hashes, after_hashes)
     diff_stat = _git_diff_stat(workspace)
+    payload = {
+        "agent": agent,
+        "summary": summary,
+        "files_modified": changed_files,
+        "diff_stat": diff_stat,
+        "reason": reason,
+        "set_on_hold": set_on_hold,
+    }
     try:
         client.post(
             f"/api/tasks/{task_id}/checkpoint",
-            json={
-                "agent": agent,
-                "summary": summary,
-                "files_modified": changed_files,
-                "diff_stat": diff_stat,
-                "reason": reason,
-                "set_on_hold": set_on_hold,
-            },
+            json=payload,
             timeout=10.0,
         )
         log(
@@ -1149,7 +1169,8 @@ def _save_auto_checkpoint(
             f"Saved checkpoint for task #{task_id} (on_hold={set_on_hold}, {len(changed_files)} file(s) changed in run).",
         )
     except Exception as exc:
-        log("WARN", f"Could not save checkpoint for task #{task_id}: {exc}")
+        log("WARN", f"Could not post checkpoint for task #{task_id} ({exc}); writing local fallback.")
+        _write_pending_checkpoint_fallback(str(client.base_url).rstrip("/"), {"task_id": task_id, **payload})
     return changed_files
 
 
@@ -1853,6 +1874,17 @@ def main() -> int:
                 f"Another runner for agent '{args.agent}' against {api_base} is already running{pid_info}. Exiting.",
             )
             return 1
+
+    def _handle_stop_signal(signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    for sig_name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_stop_signal)
+            except (ValueError, OSError):
+                pass
 
     global _console_streamer
     presence: _PresenceStream | None = None

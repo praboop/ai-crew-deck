@@ -949,12 +949,36 @@ def _task_with_milestone(conn: sqlite3.Connection, task_id: int) -> dict[str, An
     return d
 
 
+def _get_runner_shutdown_mode_conn(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'runner_shutdown_mode'"
+    ).fetchone()
+    val = (row["value"] or "").strip().lower() if row else ""
+    return val if val in ("graceful", "detached") else "graceful"
+
+
+def _get_runner_shutdown_timeout_conn(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'runner_shutdown_timeout_sec'"
+    ).fetchone()
+    if row and row["value"]:
+        try:
+            n = int(row["value"])
+            if 5 <= n <= 300:
+                return n
+        except ValueError:
+            pass
+    return 30
+
+
 def get_settings() -> dict[str, Any]:
     with get_conn() as conn:
         return {
             "max_review_rounds": _get_max_review_rounds_conn(conn),
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
+            "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
+            "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
 
 
@@ -968,6 +992,8 @@ def update_settings(
     max_review_rounds: int | None = None,
     board_paused: bool | None = None,
     auto_activate_unblocked: bool | None = None,
+    runner_shutdown_mode: str | None = None,
+    runner_shutdown_timeout_sec: int | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     with get_conn() as conn:
@@ -1006,10 +1032,39 @@ def update_settings(
                 """,
                 ("1" if auto_activate_unblocked else "0", now),
             )
+        if runner_shutdown_mode is not None:
+            mode = runner_shutdown_mode.strip().lower()
+            if mode not in ("graceful", "detached"):
+                raise ValueError("runner_shutdown_mode must be 'graceful' or 'detached'.")
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('runner_shutdown_mode', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (mode, now),
+            )
+        if runner_shutdown_timeout_sec is not None:
+            if runner_shutdown_timeout_sec < 5 or runner_shutdown_timeout_sec > 300:
+                raise ValueError("runner_shutdown_timeout_sec must be between 5 and 300.")
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('runner_shutdown_timeout_sec', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (str(int(runner_shutdown_timeout_sec)), now),
+            )
         return {
             "max_review_rounds": _get_max_review_rounds_conn(conn),
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
+            "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
+            "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
 
 
@@ -2930,6 +2985,8 @@ def get_board() -> dict[str, Any]:
             "max_review_rounds": limit,
             "board_paused": _get_bool_setting(conn, "board_paused", False),
             "auto_activate_unblocked": _get_bool_setting(conn, "auto_activate_unblocked", False),
+            "runner_shutdown_mode": _get_runner_shutdown_mode_conn(conn),
+            "runner_shutdown_timeout_sec": _get_runner_shutdown_timeout_conn(conn),
         }
 
         proposals = [
@@ -3342,6 +3399,22 @@ def reset_board(
                 INSERT INTO settings (key, value, updated_at)
                 VALUES ('auto_activate_unblocked', '0', ?)
                 ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('runner_shutdown_mode', 'graceful', ?)
+                ON CONFLICT(key) DO UPDATE SET value = 'graceful', updated_at = excluded.updated_at
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('runner_shutdown_timeout_sec', '30', ?)
+                ON CONFLICT(key) DO UPDATE SET value = '30', updated_at = excluded.updated_at
                 """,
                 (now,),
             )

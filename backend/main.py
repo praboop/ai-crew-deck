@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -48,16 +53,112 @@ RuleScopeType = Literal["shared", "supervisor", "worker"]
 RUNNER_SCRIPT = Path(__file__).resolve().parent / "agent_runner.py"
 
 
+def _pid_is_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _flush_pending_checkpoints() -> int:
+    """Import any fallback checkpoint files written by runners during server teardown."""
+    flushed = 0
+    for fp in Path(tempfile.gettempdir()).glob("aicrewdeck_pending_checkpoint_*.json"):
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            task_id = int(data.get("task_id") or 0)
+            if task_id > 0:
+                db.save_checkpoint(
+                    task_id,
+                    agent=str(data.get("agent") or "worker"),
+                    summary=str(data.get("summary") or "Interrupted during server restart."),
+                    files_modified=list(data.get("files_modified") or []),
+                    diff_stat=str(data.get("diff_stat") or ""),
+                    reason=str(data.get("reason") or "server_shutdown"),
+                    set_on_hold=bool(data.get("set_on_hold", True)),
+                )
+                flushed += 1
+            fp.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"[board] Could not flush pending checkpoint {fp.name}: {exc}", flush=True)
+    return flushed
+
+
+def _managed_pids_file() -> Path:
+    db_key = os.environ.get("AICREWDECK_DB") or os.environ.get("TASKBOARD_DB") or str(db.DB_PATH)
+    digest = hashlib.sha256(str(Path(db_key).resolve()).encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / f"aicrewdeck_managed_pids_{digest}.json"
+
+
 class _ManagedRunnerManager:
     """Spawns, tracks, and cleanly shuts down local agent_runner.py subprocesses."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._detached_pids: dict[str, int] = {}
         self._last_rc: dict[str, int] = {}
 
     def _is_alive(self, proc: subprocess.Popen[str] | None) -> bool:
         return proc is not None and proc.poll() is None
+
+    def _save_persisted_pids_unlocked(self) -> None:
+        data: dict[str, int] = {}
+        for name, pid in list(self._detached_pids.items()):
+            if _pid_is_alive(pid):
+                data[name] = int(pid)
+            else:
+                self._detached_pids.pop(name, None)
+        for name, proc in self._procs.items():
+            if self._is_alive(proc):
+                data[name] = int(proc.pid)
+        fp = _managed_pids_file()
+        try:
+            if data:
+                tmp = fp.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data), encoding="utf-8")
+                os.replace(tmp, fp)
+            else:
+                fp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def load_persisted_pids(self) -> list[str]:
+        fp = _managed_pids_file()
+        if not fp.exists():
+            return []
+        restored: list[str] = []
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        with self._lock:
+            for name, pid in (raw.items() if isinstance(raw, dict) else []):
+                try:
+                    pid_int = int(pid)
+                except (TypeError, ValueError):
+                    continue
+                if _pid_is_alive(pid_int) and not self._is_alive(self._procs.get(name)):
+                    self._detached_pids[str(name)] = pid_int
+                    restored.append(str(name))
+            self._save_persisted_pids_unlocked()
+        return restored
 
     def status_for(self, name: str) -> dict[str, Any]:
         with self._lock:
@@ -65,16 +166,37 @@ class _ManagedRunnerManager:
             alive = self._is_alive(proc)
             if proc is not None and not alive:
                 self._last_rc[name] = proc.returncode if proc.returncode is not None else -1
+            if alive and proc is not None:
+                return {
+                    "running": True,
+                    "pid": proc.pid,
+                    "managed": True,
+                    "detached": False,
+                    "returncode": None,
+                }
+            dpid = self._detached_pids.get(name)
+            if dpid and _pid_is_alive(dpid):
+                return {
+                    "running": True,
+                    "pid": dpid,
+                    "managed": True,
+                    "detached": True,
+                    "returncode": None,
+                }
+            if dpid is not None:
+                self._detached_pids.pop(name, None)
+                self._save_persisted_pids_unlocked()
             return {
-                "running": alive,
-                "pid": proc.pid if alive and proc else None,
+                "running": False,
+                "pid": None,
                 "managed": proc is not None,
-                "returncode": None if alive else self._last_rc.get(name),
+                "detached": False,
+                "returncode": self._last_rc.get(name),
             }
 
     def status_map(self) -> dict[str, dict[str, Any]]:
         with self._lock:
-            names = set(self._procs.keys()) | set(self._last_rc.keys())
+            names = set(self._procs.keys()) | set(self._detached_pids.keys()) | set(self._last_rc.keys())
         return {n: self.status_for(n) for n in names}
 
     def start(self, config: dict[str, Any], *, api_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
@@ -84,10 +206,16 @@ class _ManagedRunnerManager:
         if not workspace or not cmd_tpl:
             raise ValueError(f"Runner '{name}' requires both 'workspace' and 'cmd' to start.")
 
+        settings = db.get_settings()
+        detached = settings.get("runner_shutdown_mode") == "detached"
+
         with self._lock:
             existing = self._procs.get(name)
             if self._is_alive(existing):
                 raise RuntimeError(f"Runner '{name}' is already running (pid={existing.pid}).")
+            dpid = self._detached_pids.get(name)
+            if dpid and _pid_is_alive(dpid):
+                raise RuntimeError(f"Runner '{name}' is already running (detached pid={dpid}).")
 
             cli = [
                 sys.executable, "-X", "utf8", "-u", str(RUNNER_SCRIPT),
@@ -116,71 +244,150 @@ class _ManagedRunnerManager:
             if config.get("notes"):
                 cli.extend(["--notes", str(config["notes"])])
 
-            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(
-                cli,
-                cwd=workspace if Path(workspace).exists() else str(Path(__file__).resolve().parent),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-            )
-            self._procs[name] = proc
-            self._last_rc.pop(name, None)
+            popen_kwargs: dict[str, Any] = {
+                "cwd": workspace if Path(workspace).exists() else str(Path(__file__).resolve().parent),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                flags = subprocess.CREATE_NEW_PROCESS_GROUP
+                if detached:
+                    flags |= getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                popen_kwargs["creationflags"] = flags
+            elif detached:
+                popen_kwargs["start_new_session"] = True
 
-        lines = hub.append_console(name, [f"[board] Started managed runner '{name}' (pid={proc.pid}, role={config.get('role', 'worker')})."])
+            if detached:
+                popen_kwargs["stderr"] = subprocess.DEVNULL
+            else:
+                popen_kwargs["stderr"] = subprocess.PIPE
+                popen_kwargs["text"] = True
+                popen_kwargs["encoding"] = "utf-8"
+                popen_kwargs["errors"] = "replace"
+
+            proc = subprocess.Popen(cli, **popen_kwargs)
+            if detached:
+                self._detached_pids[name] = proc.pid
+                self._procs.pop(name, None)
+            else:
+                self._procs[name] = proc
+                self._detached_pids.pop(name, None)
+            self._last_rc.pop(name, None)
+            self._save_persisted_pids_unlocked()
+
+        mode_label = "detached" if detached else "managed"
+        lines = hub.append_console(
+            name,
+            [f"[board] Started {mode_label} runner '{name}' (pid={proc.pid}, role={config.get('role', 'worker')})."],
+        )
         if lines:
             hub.broadcast("agent_console", {"agent": name, "lines": lines})
 
-        def _watch(target_name: str, p: subprocess.Popen[str]) -> None:
-            if p.stderr is not None:
-                for line in p.stderr:
-                    txt = line.rstrip("\r\n")
-                    if txt:
-                        added = hub.append_console(target_name, [txt])
-                        if added:
-                            hub.broadcast("agent_console", {"agent": target_name, "lines": added})
-            rc = p.wait()
-            with self._lock:
-                self._last_rc[target_name] = rc
-            added = hub.append_console(target_name, [f"[board] Managed runner '{target_name}' exited (rc={rc})."])
-            if added:
-                hub.broadcast("agent_console", {"agent": target_name, "lines": added})
-            hub.broadcast("runners_updated", {"statuses": self.status_map()})
+        if not detached:
+            def _watch(target_name: str, p: subprocess.Popen[str]) -> None:
+                if p.stderr is not None:
+                    for line in p.stderr:
+                        txt = line.rstrip("\r\n")
+                        if txt:
+                            added = hub.append_console(target_name, [txt])
+                            if added:
+                                hub.broadcast("agent_console", {"agent": target_name, "lines": added})
+                rc = p.wait()
+                with self._lock:
+                    self._last_rc[target_name] = rc
+                    self._save_persisted_pids_unlocked()
+                added = hub.append_console(target_name, [f"[board] Managed runner '{target_name}' exited (rc={rc})."])
+                if added:
+                    hub.broadcast("agent_console", {"agent": target_name, "lines": added})
+                hub.broadcast("runners_updated", {"statuses": self.status_map()})
 
-        threading.Thread(target=_watch, args=(name, proc), daemon=True).start()
+            threading.Thread(target=_watch, args=(name, proc), daemon=True).start()
         return self.status_for(name)
 
-    def stop(self, name: str) -> dict[str, Any]:
+    def _force_kill_pid(self, pid: int) -> None:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def stop(self, name: str, *, timeout_sec: float | None = None) -> dict[str, Any]:
+        if timeout_sec is None:
+            try:
+                timeout_sec = float(db.get_settings().get("runner_shutdown_timeout_sec", 30))
+            except Exception:
+                timeout_sec = 30.0
+        timeout_sec = max(5.0, min(300.0, float(timeout_sec)))
+
         with self._lock:
             proc = self._procs.get(name)
-        if not self._is_alive(proc):
+            dpid = self._detached_pids.get(name)
+
+        if self._is_alive(proc):
+            assert proc is not None
+            try:
+                if os.name == "nt":
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    proc.terminate()
+                proc.wait(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                self._force_kill_pid(proc.pid)
+            except Exception:
+                try:
+                    self._force_kill_pid(proc.pid)
+                except Exception:
+                    pass
+            with self._lock:
+                self._save_persisted_pids_unlocked()
             return self.status_for(name)
-        assert proc is not None
-        try:
-            proc.terminate()
-            proc.wait(timeout=4.0)
-        except subprocess.TimeoutExpired:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
-            else:
-                proc.kill()
-        except Exception:
-            pass
+
+        if dpid and _pid_is_alive(dpid):
+            try:
+                sig = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if os.name == "nt" else signal.SIGTERM
+                os.kill(dpid, sig)
+            except OSError:
+                pass
+            deadline = time.monotonic() + timeout_sec
+            while time.monotonic() < deadline:
+                if not _pid_is_alive(dpid):
+                    break
+                time.sleep(0.25)
+            if _pid_is_alive(dpid):
+                self._force_kill_pid(dpid)
+            with self._lock:
+                self._detached_pids.pop(name, None)
+                self._save_persisted_pids_unlocked()
         return self.status_for(name)
 
-    def stop_all(self) -> None:
+    def stop_all(self, *, timeout_sec: float | None = None) -> None:
         with self._lock:
-            names = [n for n, p in self._procs.items() if self._is_alive(p)]
-        for n in names:
-            self.stop(n)
+            names = [
+                n for n, p in self._procs.items() if self._is_alive(p)
+            ] + [
+                n for n, pid in self._detached_pids.items() if _pid_is_alive(pid)
+            ]
+        unique = list(dict.fromkeys(names))
+        if not unique:
+            return
+        threads = [
+            threading.Thread(target=self.stop, args=(n,), kwargs={"timeout_sec": timeout_sec}, daemon=True)
+            for n in unique
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    def active_count(self) -> int:
+        return sum(1 for st in self.status_map().values() if st.get("running"))
 
 
 runner_manager = _ManagedRunnerManager()
@@ -190,6 +397,12 @@ runner_manager = _ManagedRunnerManager()
 async def lifespan(_: FastAPI):
     hub.shutting_down = False
     db.init_db()
+    flushed_start = _flush_pending_checkpoints()
+    if flushed_start:
+        print(f"[board] Recovered {flushed_start} pending runner checkpoint(s) on startup.", flush=True)
+    restored = runner_manager.load_persisted_pids()
+    if restored:
+        print(f"[board] Reattached to {len(restored)} detached runner(s): {', '.join(restored)}", flush=True)
     auto_stop = threading.Event()
 
     def _auto_start_runners() -> None:
@@ -199,6 +412,8 @@ async def lifespan(_: FastAPI):
             if auto_stop.is_set() or hub.shutting_down:
                 break
             if cfg.get("auto_start") and cfg.get("workspace") and cfg.get("cmd"):
+                if runner_manager.status_for(cfg["agent_name"]).get("running"):
+                    continue
                 try:
                     runner_manager.start(cfg)
                 except Exception:
@@ -210,7 +425,21 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         auto_stop.set()
-        runner_manager.stop_all()
+        try:
+            settings = db.get_settings()
+        except Exception:
+            settings = {}
+        mode = settings.get("runner_shutdown_mode", "graceful")
+        timeout_sec = float(settings.get("runner_shutdown_timeout_sec", 30))
+        if mode == "detached":
+            n = runner_manager.active_count()
+            if n:
+                print(f"[board] Detached restart mode: leaving {n} runner(s) running.", flush=True)
+        else:
+            runner_manager.stop_all(timeout_sec=timeout_sec)
+            flushed_end = _flush_pending_checkpoints()
+            if flushed_end:
+                print(f"[board] Saved {flushed_end} graceful shutdown checkpoint(s).", flush=True)
         hub.begin_shutdown()
 
 
@@ -466,6 +695,8 @@ class SettingsUpdateRequest(BaseModel):
     max_review_rounds: int | None = Field(None, ge=1, le=50)
     board_paused: bool | None = None
     auto_activate_unblocked: bool | None = None
+    runner_shutdown_mode: Literal["graceful", "detached"] | None = None
+    runner_shutdown_timeout_sec: int | None = Field(None, ge=5, le=300)
 
 
 class BoardResetRequest(BaseModel):
@@ -748,6 +979,8 @@ def update_settings(payload: SettingsUpdateRequest):
             max_review_rounds=payload.max_review_rounds,
             board_paused=payload.board_paused,
             auto_activate_unblocked=payload.auto_activate_unblocked,
+            runner_shutdown_mode=payload.runner_shutdown_mode,
+            runner_shutdown_timeout_sec=payload.runner_shutdown_timeout_sec,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -3642,7 +3642,7 @@ function InboxDrawer({
   );
 }
 
-function MaintenanceModal({ board, agents, rules, proposals, docsSynced, onClose, onResetDone }) {
+function MaintenanceModal({ board, agents, rules, proposals, docsSynced, settings, onSettingsSaved, onClose, onResetDone }) {
   const [opts, setOpts] = useState({
     tasks: true,
     direct_messages: false,
@@ -3650,10 +3650,51 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, onClose
     rules: false,
     settings: false,
   });
+  const [restartMode, setRestartMode] = useState(settings?.runner_shutdown_mode || "graceful");
+  const [shutdownTimeout, setShutdownTimeout] = useState(String(settings?.runner_shutdown_timeout_sec ?? 30));
+  const [savingRestart, setSavingRestart] = useState(false);
+  const [restartNotice, setRestartNotice] = useState("");
+  const [restartError, setRestartError] = useState("");
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    setRestartMode(settings?.runner_shutdown_mode || "graceful");
+    setShutdownTimeout(String(settings?.runner_shutdown_timeout_sec ?? 30));
+  }, [settings?.runner_shutdown_mode, settings?.runner_shutdown_timeout_sec]);
+
+  const restartDirty =
+    restartMode !== (settings?.runner_shutdown_mode || "graceful") ||
+    Number(shutdownTimeout) !== Number(settings?.runner_shutdown_timeout_sec ?? 30);
+
+  async function handleSaveRestart() {
+    const parsedTimeout = Number(shutdownTimeout);
+    if (!Number.isInteger(parsedTimeout) || parsedTimeout < 5 || parsedTimeout > 300) {
+      setRestartError("Shutdown timeout must be an integer between 5 and 300 seconds.");
+      return;
+    }
+    setSavingRestart(true);
+    setRestartError("");
+    setRestartNotice("");
+    try {
+      const updated = await saveSettings({
+        runner_shutdown_mode: restartMode,
+        runner_shutdown_timeout_sec: parsedTimeout,
+      });
+      onSettingsSaved?.(updated);
+      setRestartNotice(
+        updated.runner_shutdown_mode === "detached"
+          ? "Saved: Detached mode enabled. Restart already-running runners once so they launch detached."
+          : `Saved: Graceful checkpoint & stop (${updated.runner_shutdown_timeout_sec}s timeout).`
+      );
+    } catch (err) {
+      setRestartError(err.message);
+    } finally {
+      setSavingRestart(false);
+    }
+  }
 
   const counts = board.counts || EMPTY_COUNTS;
   const unfinished = counts.total - (counts.done || 0);
@@ -3703,6 +3744,61 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, onClose
 
         <div className="quota-section">
           <div className="quota-section-head">
+            <span>Server Restart &amp; Runners</span>
+            <span className="msg-time">Managed runners</span>
+          </div>
+          {restartError && <div className="error-banner">{restartError}</div>}
+          {restartNotice && <p className="rules-status" style={{ margin: "0 0 8px" }}>{restartNotice}</p>}
+          <div className="reset-checks" style={{ marginBottom: 10 }}>
+            <label className="reset-check">
+              <input
+                type="radio"
+                name="runner_shutdown_mode"
+                value="graceful"
+                checked={restartMode === "graceful"}
+                onChange={() => setRestartMode("graceful")}
+              />
+              <span><strong>Graceful checkpoint &amp; stop</strong> — sends stop signal so active runners save an <code>on_hold</code> checkpoint before exiting.</span>
+            </label>
+            <label className="reset-check">
+              <input
+                type="radio"
+                name="runner_shutdown_mode"
+                value="detached"
+                checked={restartMode === "detached"}
+                onChange={() => setRestartMode("detached")}
+              />
+              <span><strong>Detached (survive restarts)</strong> — keeps runners alive across <code>uvicorn</code> restarts; they reconnect automatically when the server returns.</span>
+            </label>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12, color: restartMode === "detached" ? "var(--text-dim)" : "var(--text-muted)" }}>
+              <span>Graceful timeout (sec):</span>
+              <input
+                type="number"
+                className="settings-input"
+                min={5}
+                max={300}
+                value={shutdownTimeout}
+                disabled={restartMode === "detached"}
+                onChange={(e) => setShutdownTimeout(e.target.value)}
+                style={{ width: 72 }}
+                aria-label="Graceful runner shutdown timeout in seconds"
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleSaveRestart}
+              disabled={savingRestart || !restartDirty}
+            >
+              {savingRestart ? "Saving..." : "Save Restart Mode"}
+            </button>
+          </div>
+        </div>
+
+        <div className="quota-section">
+          <div className="quota-section-head">
             <span>Data &amp; Selective Reset</span>
             <span className="msg-time">Irreversible</span>
           </div>
@@ -3729,7 +3825,7 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, onClose
             </label>
             <label className="reset-check">
               <input type="checkbox" checked={opts.settings} onChange={(e) => setOpts({ ...opts, settings: e.target.checked })} />
-              <span><strong>Settings</strong> (resets <code>max_review_rounds</code> to 5 and unpauses board)</span>
+              <span><strong>Settings</strong> (resets <code>max_review_rounds</code> to 5, restart mode to graceful/30s, and unpauses board)</span>
             </label>
           </div>
 
@@ -5637,6 +5733,8 @@ export default function App() {
           rules={rules}
           proposals={proposals}
           docsSynced={docsSynced}
+          settings={board.settings}
+          onSettingsSaved={(updated) => setBoard((prev) => ({ ...prev, settings: updated }))}
           onClose={() => setShowMaintModal(false)}
           onResetDone={() => {
             hydratedActivityRef.current.clear();
