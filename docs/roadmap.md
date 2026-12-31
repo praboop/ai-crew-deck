@@ -77,9 +77,20 @@ Tracked enhancements for future releases. Completed features are documented in [
   - Two-layer rules: global base rules + optional `project_rules(project_id, scope, agent_name?)` overrides/addenda.
   - `register_agent(project=...)` returns `project_rules_configured: true|false`; supervisors inspect project conventions **only** when `false` (0 extra tokens on subsequent launches) and submit overrides through the existing **Proposals** flow requiring human **Approve & Push** (plus a `No Overrides Needed` action).
 
+### 8. Automatic Supervisor Failover & Failback (`Planned` — Design Agreed)
+- **Status:** Designed (not yet implemented).
+- **Problem:** When the primary supervisor hits a multi-hour quota exhaustion, swapping to a standby supervisor currently requires manually pausing the old runner, configuring/starting a new one, and handling `task.source_agent` ownership checks.
+- **Proposed Design (single active baton + spawned on-demand):**
+  - Keep `role="supervisor"` with per-project (or board-level) **`preferred_supervisor`** (exactly 1), ordered **`standby_supervisors`** (0+), and a single **`active_supervisor`** baton.
+  - Relax task authorization (`db.py`) to allow `active_supervisor`, `task.source_agent`, or `human` so promoted standbys immediately review, activate, and approve open tasks without manual reassignment.
+  - **Spawn on-demand (not always alive):** zero idle processes, zero accidental double-wakeups; reuses `_ManagedRunnerManager.start(...)` (~1–2s spawn) and graceful `CTRL_BREAK_EVENT` / `SIGTERM` stop.
+  - **Failover trigger:** When `preferred_supervisor` hits `quota_exhausted` with cooldown **`> 10 min`** (or unknown after failed probes), wait ~10s for in-flight checkpoints, transfer baton to the first healthy standby, post 1 compact `board → standby` handoff summary (open tasks, checkpoints, pending reviews, open human questions), and spawn standby. Short rate limits (`≤ 10 min`) simply wait on primary.
+  - **Graceful failback & anti-flapping:** When primary recovers (`PONG` probe passes, cooldown expires, or human clicks **Resume**), set `failback_pending = true` so standby finishes its current turn, posts a 3–5 line handoff note, and exits cleanly before returning the baton to `preferred` (minimum dwell time of `10 min` or current task completion to prevent flapping).
+  - Pairs naturally with **#7 Multi-Project Support** (each project defines its own `preferred_supervisor` and standby list) and an opt-in toggle in `Settings → Workflow`.
+
 ## Deferred / Parked
 
-### 8. Event-Driven Triage / "Scrum Master" Agent
+### 9. Event-Driven Triage / "Scrum Master" Agent
 - **Status:** Deferred (parked for now)
 - **Rationale:** Routine monitoring (counting completed tasks, rotating supervisor sessions, checking heartbeats/SSE disconnects, expiring leases) belongs in deterministic backend/runner code (#1–#4 above), **not** an always-on LLM loop.
 - **Where an LLM triage role *might* help later:** Only as an **exception-triggered** helper (not polling!) for ambiguous escalations—summarizing stalled milestones for the human, suggesting task splits, or flagging scope conflicts in incoming human direct messages.
