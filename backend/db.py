@@ -2728,6 +2728,86 @@ def _parse_iso(ts: str | None) -> float | None:
         return None
 
 
+def _compute_task_active_wait_min(
+    t_msgs: list[sqlite3.Row],
+    source_agent: str,
+    created_at: str,
+    updated_at: str,
+) -> tuple[float | None, float | None, float | None]:
+    """Split a completed task's timeline into (active_min, wait_min, wall_min).
+
+    Counts intervals during active work/review/fixing as active_min, and gaps
+    spent queued, awaiting human/supervisor answer, or on_hold as wait_min.
+    Caps any single silent interval inside an active state at 60 min (remainder
+    counted as wait_min) so overnight sleeps don't distort active averages.
+    """
+    start_ts = next(
+        (
+            m["created_at"]
+            for m in t_msgs
+            if m["kind"] in ("status", "question", "review_request", "error")
+            and m["from_agent"] != source_agent
+        ),
+        next(
+            (m["created_at"] for m in t_msgs if m["kind"] in ("status", "question", "review_request")),
+            created_at,
+        ),
+    )
+    end_ts = next(
+        (m["created_at"] for m in reversed(t_msgs) if m["kind"] == "result"),
+        updated_at,
+    )
+    t0, t1 = _parse_iso(start_ts), _parse_iso(end_ts)
+    if t0 is None or t1 is None or t1 < t0:
+        return None, None, None
+    wall_sec = t1 - t0
+    active_sec = 0.0
+    wait_sec = 0.0
+    cur_state = "active"
+    prev_t = t0
+    ACTIVE_CAP_SEC = 3600.0
+    for m in t_msgs:
+        mt = _parse_iso(m["created_at"])
+        if mt is None or mt < t0:
+            continue
+        if mt > t1:
+            break
+        dt = max(0.0, mt - prev_t)
+        if cur_state == "active":
+            act_part = min(dt, ACTIVE_CAP_SEC)
+            active_sec += act_part
+            wait_sec += dt - act_part
+        else:
+            wait_sec += dt
+        prev_t = mt
+        kind = m["kind"]
+        if kind == "question":
+            cur_state = "wait"
+        elif kind == "status" and "on_hold" in (m["body"] if "body" in m.keys() else ""):
+            cur_state = "wait"
+        elif kind in ("answer", "review_request", "review_feedback", "delegate", "status"):
+            cur_state = "active"
+    tail = max(0.0, t1 - prev_t)
+    if cur_state == "active":
+        act_part = min(tail, ACTIVE_CAP_SEC)
+        active_sec += act_part
+        wait_sec += tail - act_part
+    else:
+        wait_sec += tail
+    return round(active_sec / 60.0, 1), round(wait_sec / 60.0, 1), round(wall_sec / 60.0, 1)
+
+
+def _median(vals: list[float]) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return round(s[mid], 1)
+    return round((s[mid - 1] + s[mid]) / 2.0, 1)
+
+
 def get_metrics() -> dict[str, Any]:
     """Compute per-agent performance metrics directly from SQLite tasks & messages."""
     with get_conn() as conn:
@@ -2736,21 +2816,34 @@ def get_metrics() -> dict[str, Any]:
         agents_map = {
             r["name"]: _hydrate_agent(_row_to_dict(r), version) for r in agents_rows
         }
+        prop_rows = conn.execute("SELECT status FROM rule_proposals").fetchall()
+        proposals_summary = {
+            "total": len(prop_rows),
+            "pending": sum(1 for r in prop_rows if r["status"] == "pending"),
+            "approved": sum(1 for r in prop_rows if r["status"] == "approved"),
+            "rejected": sum(1 for r in prop_rows if r["status"] == "rejected"),
+        }
 
         tasks_rows = conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
-        msgs_rows = conn.execute("SELECT task_id, from_agent, kind, created_at FROM messages ORDER BY id ASC").fetchall()
+        msgs_rows = conn.execute("SELECT task_id, from_agent, kind, body, created_at FROM messages ORDER BY id ASC").fetchall()
 
         msgs_by_task: dict[int, list[sqlite3.Row]] = {}
         for m in msgs_rows:
             msgs_by_task.setdefault(int(m["task_id"]), []).append(m)
 
         buckets: dict[str, dict[str, Any]] = {}
+        all_done = 0
+        all_first_pass = 0
+        all_rev_rounds = 0
+        all_active_mins: list[float] = []
+        tag_global: dict[str, dict[str, Any]] = {}
 
         def _ensure_bucket(agent_name: str) -> dict[str, Any]:
             if agent_name not in buckets:
                 info = agents_map.get(agent_name, {})
                 buckets[agent_name] = {
                     "agent": agent_name,
+                    "display_name": info.get("display_name", ""),
                     "role": info.get("role", "worker"),
                     "model": info.get("model", ""),
                     "tier": info.get("tier", ""),
@@ -2762,6 +2855,8 @@ def get_metrics() -> dict[str, Any]:
                     "first_pass_count": 0,
                     "total_review_rounds": 0,
                     "durations_min": [],
+                    "active_mins": [],
+                    "wait_mins": [],
                     "capability_breakdown": {},
                     "tag_stats": {},
                     "recent_completed": [],
@@ -2785,36 +2880,32 @@ def get_metrics() -> dict[str, Any]:
             if status == "done":
                 b["tasks_done"] += 1
                 b["total_review_rounds"] += rev_rounds
+                all_done += 1
+                all_rev_rounds += rev_rounds
                 if rev_rounds == 0:
                     b["first_pass_count"] += 1
+                    all_first_pass += 1
 
-                # Duration: from worker's first non-delegate action (ignoring supervisor reminders) to final result
-                start_ts = next(
-                    (
-                        m["created_at"]
-                        for m in t_msgs
-                        if m["kind"] in ("status", "question", "review_request", "error")
-                        and m["from_agent"] != t["source_agent"]
-                    ),
-                    next(
-                        (m["created_at"] for m in t_msgs if m["kind"] in ("status", "question", "review_request")),
-                        t["created_at"],
-                    ),
-                )
                 end_ts = next(
                     (m["created_at"] for m in reversed(t_msgs) if m["kind"] == "result"),
                     t["updated_at"],
                 )
-                t0, t1 = _parse_iso(start_ts), _parse_iso(end_ts)
-                dur_min = round((t1 - t0) / 60.0, 1) if (t0 is not None and t1 is not None and t1 >= t0) else None
+                active_min, wait_min, dur_min = _compute_task_active_wait_min(
+                    t_msgs, t["source_agent"], t["created_at"], t["updated_at"]
+                )
                 if dur_min is not None:
                     b["durations_min"].append(dur_min)
+                if active_min is not None:
+                    b["active_mins"].append(active_min)
+                    all_active_mins.append(active_min)
+                if wait_min is not None:
+                    b["wait_mins"].append(wait_min)
 
                 for tag in tags:
                     b["capability_breakdown"][tag] = b["capability_breakdown"].get(tag, 0) + 1
                     ts = b["tag_stats"].setdefault(
                         tag,
-                        {"done": 0, "first_pass": 0, "review_rounds": 0, "durations": []},
+                        {"done": 0, "first_pass": 0, "review_rounds": 0, "durations": [], "active": []},
                     )
                     ts["done"] += 1
                     ts["review_rounds"] += rev_rounds
@@ -2822,6 +2913,29 @@ def get_metrics() -> dict[str, Any]:
                         ts["first_pass"] += 1
                     if dur_min is not None:
                         ts["durations"].append(dur_min)
+                    if active_min is not None:
+                        ts["active"].append(active_min)
+
+                    tg = tag_global.setdefault(
+                        tag,
+                        {"done": 0, "first_pass": 0, "review_rounds": 0, "active": [], "by_agent": {}},
+                    )
+                    tg["done"] += 1
+                    tg["review_rounds"] += rev_rounds
+                    if rev_rounds == 0:
+                        tg["first_pass"] += 1
+                    if active_min is not None:
+                        tg["active"].append(active_min)
+                    tga = tg["by_agent"].setdefault(
+                        worker,
+                        {"done": 0, "first_pass": 0, "review_rounds": 0, "active": []},
+                    )
+                    tga["done"] += 1
+                    tga["review_rounds"] += rev_rounds
+                    if rev_rounds == 0:
+                        tga["first_pass"] += 1
+                    if active_min is not None:
+                        tga["active"].append(active_min)
 
                 b["recent_completed"].append(
                     {
@@ -2830,6 +2944,8 @@ def get_metrics() -> dict[str, Any]:
                         "tags": tags,
                         "review_rounds": rev_rounds,
                         "duration_min": dur_min,
+                        "active_min": active_min,
+                        "wait_min": wait_min,
                         "completed_at": end_ts,
                     }
                 )
@@ -2842,6 +2958,8 @@ def get_metrics() -> dict[str, Any]:
         for b in buckets.values():
             done = b["tasks_done"]
             durations = b.pop("durations_min")
+            active_mins = b.pop("active_mins")
+            wait_mins = b.pop("wait_mins")
             first_pass = b.pop("first_pass_count")
             raw_tag_stats = b.pop("tag_stats")
             by_tag: dict[str, dict[str, Any]] = {}
@@ -2856,20 +2974,64 @@ def get_metrics() -> dict[str, Any]:
                         if ts["durations"]
                         else None
                     ),
+                    "median_active_min": _median(ts["active"]),
                 }
             b["by_tag"] = by_tag
             b["recent_completed"] = sorted(
                 b["recent_completed"],
                 key=lambda x: x.get("completed_at") or "",
                 reverse=True,
-            )[:5]
+            )[:6]
             b["avg_review_rounds"] = round(b["total_review_rounds"] / done, 2) if done else 0.0
             b["first_pass_rate"] = round((first_pass / done) * 100.0, 1) if done else None
             b["avg_duration_min"] = round(sum(durations) / len(durations), 1) if durations else None
+            b["median_active_min"] = _median(active_mins)
+            b["avg_wait_min"] = round(sum(wait_mins) / len(wait_mins), 1) if wait_mins else None
             results.append(b)
 
         results.sort(key=lambda x: (-x["tasks_done"], x["agent"]))
-        return {"agents": results}
+
+        tag_matrix = []
+        for tag, tg in sorted(tag_global.items(), key=lambda kv: (-kv[1]["done"], kv[0])):
+            td = tg["done"]
+            per_agent = {}
+            for ag_name, tga in tg["by_agent"].items():
+                ad = tga["done"]
+                per_agent[ag_name] = {
+                    "done": ad,
+                    "first_pass_rate": round((tga["first_pass"] / ad) * 100.0, 1) if ad else None,
+                    "avg_review_rounds": round(tga["review_rounds"] / ad, 2) if ad else 0.0,
+                    "median_active_min": _median(tga["active"]),
+                }
+            tag_matrix.append(
+                {
+                    "tag": tag,
+                    "done": td,
+                    "first_pass_rate": round((tg["first_pass"] / td) * 100.0, 1) if td else None,
+                    "avg_review_rounds": round(tg["review_rounds"] / td, 2) if td else 0.0,
+                    "median_active_min": _median(tg["active"]),
+                    "by_agent": per_agent,
+                }
+            )
+
+        friction_tags = sorted(
+            [t for t in tag_matrix if t["done"] >= 2],
+            key=lambda t: (t["first_pass_rate"] if t["first_pass_rate"] is not None else 100.0, -t["avg_review_rounds"], -t["done"]),
+        )[:5]
+
+        return {
+            "agents": results,
+            "summary": {
+                "total_done": all_done,
+                "overall_first_pass_rate": round((all_first_pass / all_done) * 100.0, 1) if all_done else None,
+                "avg_review_rounds": round(all_rev_rounds / all_done, 2) if all_done else 0.0,
+                "median_active_min": _median(all_active_mins),
+                "rules_version": version,
+                "proposals": proposals_summary,
+            },
+            "tag_matrix": tag_matrix,
+            "friction_tags": friction_tags,
+        }
 
 
 def update_task_status(

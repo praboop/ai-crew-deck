@@ -1961,25 +1961,47 @@ function AgentProfileModal({
 }
 
 function MetricsModal({ onClose }) {
-  const [rows, setRows] = useState([]);
+  const [data, setData] = useState(null);
+  const [tab, setTab] = useState("agents"); // "agents" | "tags" | "recent"
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   useEffect(() => {
     fetchMetrics()
-      .then((d) => setRows(d.agents || []))
+      .then((d) => setData(d))
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
   }, []);
 
+  const rows = data?.agents || [];
+  const summary = data?.summary || null;
+  const frictionTags = data?.friction_tags || [];
+  const tagMatrix = data?.tag_matrix || [];
+
+  const rateCls = (v) =>
+    v === null || v === undefined ? "" : v >= 65 ? "metrics-cell-good" : v >= 35 ? "metrics-cell-warn" : "metrics-cell-bad";
+
+  const recentAll = useMemo(() => {
+    const out = [];
+    for (const r of rows) {
+      for (const t of r.recent_completed || []) {
+        out.push({ ...t, agent: r.display_name || r.agent, agent_id: r.agent });
+      }
+    }
+    return out.sort((a, b) => (b.completed_at || "").localeCompare(a.completed_at || "")).slice(0, 15);
+  }, [rows]);
+
+  const activeAgents = useMemo(() => rows.filter((r) => r.tasks_done > 0 || r.tasks_active > 0), [rows]);
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+      <div className="modal modal-wide" style={{ maxWidth: 900, width: "min(900px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>Worker Performance Metrics</h2>
+          <h2>Performance &amp; Self-Improvement Metrics</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close metrics">✕</button>
         </div>
         <p className="rules-subtitle">
-          Computed live from SQLite history. Supervisors can read these via <code>get_metrics()</code> to route future tasks.
+          Computed live from SQLite history. Supervisors read these via <code>get_metrics()</code> to route work and spot recurring friction.
         </p>
         {error && <div className="error-banner">{error}</div>}
         {loading ? (
@@ -1987,82 +2009,208 @@ function MetricsModal({ onClose }) {
         ) : rows.length === 0 ? (
           <p className="rules-subtitle">No worker metrics recorded yet.</p>
         ) : (
-          <div className="metrics-table-wrap">
-            <table className="metrics-table">
-              <thead>
-                <tr>
-                  <th>Agent</th>
-                  <th>Model / Tier</th>
-                  <th>Done</th>
-                  <th>Active</th>
-                  <th>Failed</th>
-                  <th>1st-Pass</th>
-                  <th>Avg Rev</th>
-                  <th>Avg Min</th>
-                  <th>Tags / Capabilities</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((r) => (
-                  <tr key={r.agent}>
-                    <td>
-                      <strong>{r.agent}</strong>
-                      {r.notes && <div className="settings-hint">{r.notes}</div>}
-                    </td>
-                    <td>
-                      <div>{r.model || "default"}</div>
-                      {r.tier && <span className={`agent-tier ${r.tier}`}>{r.tier}</span>}
-                    </td>
-                    <td className="metrics-num">{r.tasks_done}</td>
-                    <td className="metrics-num">{r.tasks_active}</td>
-                    <td className="metrics-num">{r.tasks_failed}</td>
-                    <td className="metrics-num">
-                      {r.first_pass_rate === null ? "—" : `${r.first_pass_rate}%`}
-                    </td>
-                    <td className="metrics-num">{r.avg_review_rounds}</td>
-                    <td className="metrics-num">
-                      {r.avg_duration_min === null ? "—" : `${r.avg_duration_min}m`}
-                    </td>
-                    <td>
-                      <div className="tag-stat-list">
-                        {Object.entries(r.by_tag || {}).map(([tag, st]) => (
-                          <div key={tag} className="tag-stat-row">
-                            <span className="cap-chip">{tag}</span>
-                            <span className="recent-task-meta">
-                              {st.done} done
-                              {st.first_pass_rate !== null ? ` · ${st.first_pass_rate}% 1st` : ""}
-                              {` · ${st.avg_review_rounds} rev`}
-                              {st.avg_duration_min !== null ? ` · ${st.avg_duration_min}m` : ""}
-                            </span>
-                          </div>
+          <>
+            {summary && (
+              <div className="metrics-kpis">
+                <div className="metrics-kpi">
+                  <span className="metrics-kpi-label">Tasks Done</span>
+                  <span className="metrics-kpi-val">{summary.total_done}</span>
+                </div>
+                <div className="metrics-kpi">
+                  <span className="metrics-kpi-label">1st-Pass Rate</span>
+                  <span className={`metrics-kpi-val ${rateCls(summary.overall_first_pass_rate)}`}>
+                    {summary.overall_first_pass_rate === null ? "—" : `${summary.overall_first_pass_rate}%`}
+                  </span>
+                </div>
+                <div className="metrics-kpi">
+                  <span className="metrics-kpi-label">Avg Reviews</span>
+                  <span className="metrics-kpi-val">{summary.avg_review_rounds}</span>
+                </div>
+                <div className="metrics-kpi">
+                  <span className="metrics-kpi-label">Median Active</span>
+                  <span className="metrics-kpi-val">
+                    {summary.median_active_min === null ? "—" : `${summary.median_active_min}m`}
+                  </span>
+                </div>
+                <div className="metrics-kpi">
+                  <span className="metrics-kpi-label">Rules &amp; Proposals</span>
+                  <span className="metrics-kpi-val" style={{ fontSize: 15 }}>
+                    v{summary.rules_version}
+                    <span className="msg-time" style={{ display: "block", fontWeight: 500 }}>
+                      {summary.proposals?.approved || 0} appr · {summary.proposals?.pending || 0} pend
+                    </span>
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {frictionTags.length > 0 && (
+              <div className="metrics-friction-row">
+                <span className="settings-hint" style={{ fontWeight: 700, marginRight: 2 }}>Top friction tags:</span>
+                {frictionTags.map((ft) => (
+                  <span
+                    key={ft.tag}
+                    className={`metrics-friction-pill ${(ft.first_pass_rate ?? 100) < 25 ? "bad" : ""}`}
+                    title={`${ft.done} tasks · ${ft.avg_review_rounds} avg review rounds · median active ${ft.median_active_min ?? "—"}m`}
+                  >
+                    {ft.tag}: {ft.first_pass_rate ?? "—"}% 1st ({ft.avg_review_rounds} rev · {ft.done}x)
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="seg-toggle" style={{ marginBottom: 10, alignSelf: "flex-start" }}>
+              <button type="button" className={tab === "agents" ? "active" : ""} onClick={() => setTab("agents")}>
+                Agents ({rows.length})
+              </button>
+              <button type="button" className={tab === "tags" ? "active" : ""} onClick={() => setTab("tags")}>
+                Tag × Agent ({tagMatrix.length})
+              </button>
+              <button type="button" className={tab === "recent" ? "active" : ""} onClick={() => setTab("recent")}>
+                Recent ({recentAll.length})
+              </button>
+            </div>
+
+            {tab === "agents" && (
+              <div className="metrics-table-wrap">
+                <table className="metrics-table">
+                  <thead>
+                    <tr>
+                      <th>Agent</th>
+                      <th>Model / Tier</th>
+                      <th>Done</th>
+                      <th>Active</th>
+                      <th>1st-Pass</th>
+                      <th>Avg Rev</th>
+                      <th title="Median active execution time (excludes long idle/question/hold waits)">Med Active</th>
+                      <th title="Average total wall clock including waits/overnight pauses">Avg Wall</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((r) => (
+                      <tr key={r.agent}>
+                        <td>
+                          <strong>{r.display_name || r.agent}</strong>
+                          {r.display_name && r.display_name !== r.agent && (
+                            <span className="msg-time" style={{ marginLeft: 5, fontFamily: "var(--mono)" }}>({r.agent})</span>
+                          )}
+                          {r.notes && <div className="settings-hint">{r.notes}</div>}
+                        </td>
+                        <td>
+                          <div>{r.model || "default"}</div>
+                          {r.tier && <span className={`agent-tier ${r.tier}`}>{r.tier}</span>}
+                        </td>
+                        <td className="metrics-num">{r.tasks_done}</td>
+                        <td className="metrics-num">{r.tasks_active}</td>
+                        <td className={`metrics-num ${rateCls(r.first_pass_rate)}`}>
+                          {r.first_pass_rate === null ? "—" : `${r.first_pass_rate}%`}
+                        </td>
+                        <td className="metrics-num">{r.avg_review_rounds}</td>
+                        <td className="metrics-num">
+                          {r.median_active_min === undefined ? "—" : r.median_active_min === null ? "—" : `${r.median_active_min}m`}
+                        </td>
+                        <td className="metrics-num" style={{ color: "var(--text-dim)" }}>
+                          {r.avg_duration_min === null ? "—" : `${r.avg_duration_min}m`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {tab === "tags" && (
+              <div className="metrics-table-wrap">
+                {tagMatrix.length === 0 ? (
+                  <p className="rules-subtitle" style={{ margin: 8 }}>No tagged completed tasks yet.</p>
+                ) : (
+                  <table className="metrics-table">
+                    <thead>
+                      <tr>
+                        <th>Tag</th>
+                        <th>Done</th>
+                        <th>1st-Pass</th>
+                        <th>Avg Rev</th>
+                        <th>Med Active</th>
+                        {activeAgents.map((a) => (
+                          <th key={a.agent}>{a.display_name || a.agent}</th>
                         ))}
-                        {Object.keys(r.by_tag || {}).length === 0 && (r.capabilities || []).length > 0 && (
-                          <div className="cap-chips" style={{ marginBottom: 0 }}>
-                            {r.capabilities.map((tag) => (
-                              <span key={tag} className="file-chip">{tag}</span>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {tagMatrix.map((tm) => (
+                        <tr key={tm.tag}>
+                          <td><span className="cap-chip">{tm.tag}</span></td>
+                          <td className="metrics-num">{tm.done}</td>
+                          <td className={`metrics-num ${rateCls(tm.first_pass_rate)}`}>
+                            {tm.first_pass_rate === null ? "—" : `${tm.first_pass_rate}%`}
+                          </td>
+                          <td className="metrics-num">{tm.avg_review_rounds}</td>
+                          <td className="metrics-num">{tm.median_active_min === null ? "—" : `${tm.median_active_min}m`}</td>
+                          {activeAgents.map((a) => {
+                            const cell = tm.by_agent?.[a.agent];
+                            if (!cell) return <td key={a.agent} className="metrics-num" style={{ color: "var(--text-dim)" }}>—</td>;
+                            return (
+                              <td key={a.agent} className="metrics-num" style={{ fontSize: 11.5 }}>
+                                <span className={rateCls(cell.first_pass_rate)}>
+                                  {cell.first_pass_rate ?? "—"}%
+                                </span>
+                                <span className="msg-time" style={{ display: "block" }}>
+                                  {cell.done}x · {cell.avg_review_rounds}r{cell.median_active_min !== null ? ` · ${cell.median_active_min}m` : ""}
+                                </span>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+
+            {tab === "recent" && (
+              <div className="metrics-table-wrap">
+                <table className="metrics-table">
+                  <thead>
+                    <tr>
+                      <th>Task</th>
+                      <th>Agent</th>
+                      <th>Tags</th>
+                      <th>Rev</th>
+                      <th>Active</th>
+                      <th>Wall</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {recentAll.map((t) => (
+                      <tr key={`${t.task_number}-${t.completed_at}`}>
+                        <td>
+                          <strong style={{ fontFamily: "var(--mono)" }}>{t.task_number}</strong>
+                          <div className="settings-hint">{t.title}</div>
+                        </td>
+                        <td style={{ fontFamily: "var(--mono)", fontSize: 11.5 }}>{t.agent}</td>
+                        <td>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                            {(t.tags || []).map((tag) => (
+                              <span key={tag} className="cap-chip">{tag}</span>
                             ))}
                           </div>
-                        )}
-                      </div>
-                      {(r.recent_completed || []).length > 0 && (
-                        <div className="recent-tasks">
-                          {r.recent_completed.map((t) => (
-                            <div key={`${t.task_number}-${t.completed_at}`} className="recent-task-item">
-                              <span className="recent-task-meta">{t.task_number}</span>
-                              <span>{t.title}</span>
-                              <span className="recent-task-meta">
-                                ({t.review_rounds} rev{t.duration_min !== null ? `, ${t.duration_min}m` : ""})
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                        </td>
+                        <td className="metrics-num">{t.review_rounds}</td>
+                        <td className="metrics-num">
+                          {t.active_min === undefined || t.active_min === null ? "—" : `${t.active_min}m`}
+                        </td>
+                        <td className="metrics-num" style={{ color: "var(--text-dim)" }}>
+                          {t.duration_min === null ? "—" : `${t.duration_min}m`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
         )}
         <div className="modal-actions">
           <button type="button" className="btn btn-primary" onClick={onClose}>

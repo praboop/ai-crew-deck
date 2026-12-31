@@ -59,6 +59,7 @@ Tracked enhancements for future releases. Completed features are documented in [
   - Zero-token collection via optional generic runner stdout extraction (plus optional per-runner regex in `runner_configs`), `POST /api/tasks/{id}/usage` / optional `report_usage` MCP tool, and optional operator-configured per-agent rates (`$/1M in`, `$/1M out`, `$/1M cached`; no hardcoded vendor pricing tables).
   - Attribute **both** worker execution and supervisor review turns to each task so total ROI reflects review-loop overhead.
   - Extend `get_metrics()` and the Metrics modal with `avg_tokens_per_task`, `avg_credits_per_task`, `avg_cost_usd`, and explicit **`usage_coverage`** (`n/total` tasks reported) so partial data never misleads routing decisions. Keep `first_pass_rate` as the primary quality gate.
+  - Future evaluation additions: **task complexity/difficulty normalization** (so routing compares apples-to-apples across worker tiers) and **longitudinal 1st-pass trend charts across protocol rule versions** to measure whether approved rule updates improve quality over time.
 
 ### 7. Multi-Project Support (`Planned` — Design Agreed)
 - **Status:** Designed (not yet implemented).
