@@ -1354,6 +1354,7 @@ function AgentProfileModal({
   runnerConfig,
   runnerStatus,
   autoExpandRunner = false,
+  embedded = false,
   onClose,
   onSaved,
   onRemoved,
@@ -1524,6 +1525,7 @@ function AgentProfileModal({
   async function handleSave(resetOverride = false) {
     setSaving(true);
     setError("");
+    setQuotaNotice("");
     try {
       const res = await saveAgentProfile(agent.name, {
         display_name: displayName,
@@ -1534,7 +1536,11 @@ function AgentProfileModal({
         reset_override: resetOverride,
       });
       onSaved(res.agent);
-      onClose();
+      if (embedded) {
+        setQuotaNotice(resetOverride ? "Defaults unlocked." : "Profile saved.");
+      } else {
+        onClose();
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1542,12 +1548,11 @@ function AgentProfileModal({
     }
   }
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+  const content = (
+    <>
         <div className="modal-header">
           <h2>
-            Agent Profile: {agentLabel(agent)}
+            {embedded ? agentLabel(agent) : `Agent Profile: ${agentLabel(agent)}`}
             {agent.display_name && agent.display_name !== agent.name && (
               <span className="msg-time" style={{ marginLeft: 8, fontWeight: 500, fontFamily: "var(--mono)" }}>
                 ({agent.name})
@@ -1830,9 +1835,11 @@ function AgentProfileModal({
               Unlock Defaults
             </button>
           )}
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
+          {!embedded && (
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-primary"
@@ -1842,6 +1849,17 @@ function AgentProfileModal({
             {saving ? "Saving..." : "Save Override"}
           </button>
         </div>
+    </>
+  );
+
+  if (embedded) {
+    return <div className="settings-embedded">{content}</div>;
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        {content}
       </div>
     </div>
   );
@@ -1965,6 +1983,7 @@ function RulesModal({
   rules,
   proposals,
   agents,
+  embedded = false,
   onClose,
   onSaved,
   onProposalUpdated,
@@ -2087,9 +2106,8 @@ function RulesModal({
     }
   }
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+  const rulesBody = (
+    <>
         <div className="modal-header">
           <h2>Handshake Protocol Rules</h2>
           <span className="milestone-badge">v{rules?.version || 1}</span>
@@ -2313,9 +2331,11 @@ function RulesModal({
                 {confirmReset ? "Confirm Reset Defaults" : "Reset Defaults"}
               </button>
             )}
-            <button type="button" className="btn" onClick={onClose}>
-              Close
-            </button>
+            {!embedded && (
+              <button type="button" className="btn" onClick={onClose}>
+                Close
+              </button>
+            )}
             {activeScope !== "proposals" && (
               <button
                 type="button"
@@ -2328,6 +2348,17 @@ function RulesModal({
             )}
           </div>
         </div>
+    </>
+  );
+
+  if (embedded) {
+    return <div className="settings-embedded">{rulesBody}</div>;
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+        {rulesBody}
       </div>
     </div>
   );
@@ -3628,8 +3659,37 @@ function InboxDrawer({
   );
 }
 
-function MaintenanceModal({ board, agents, rules, proposals, docsSynced, settings, initialTab = "workflow", onSettingsSaved, onClose, onResetDone }) {
+function MaintenanceModal({
+  board,
+  agents,
+  rules,
+  proposals,
+  resources,
+  runnerConfigs,
+  runnerStatuses,
+  docsSynced,
+  settings,
+  initialTab = "workflow",
+  initialAgentName = "",
+  autoExpandRunner = false,
+  onSettingsSaved,
+  onRulesSaved,
+  onProposalUpdated,
+  onOpenEvidence,
+  onResourcesUpdated,
+  onAgentSaved,
+  onAgentRemoved,
+  onRunnersChanged,
+  onMessageAgent,
+  onOpenConsole,
+  onClose,
+  onResetDone,
+}) {
   const [activeTab, setActiveTab] = useState(initialTab || "workflow");
+  const [selectedAgentName, setSelectedAgentName] = useState(
+    () => initialAgentName || agents[0]?.name || ""
+  );
+  const [expandRunnerOnce, setExpandRunnerOnce] = useState(!!autoExpandRunner);
   const [opts, setOpts] = useState({
     tasks: true,
     direct_messages: false,
@@ -3749,8 +3809,36 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
     }
   }
 
+  const pendingProposalCount = useMemo(
+    () => (proposals || []).filter((p) => p.status === "pending").length,
+    [proposals]
+  );
+  const heldLeaseCount = useMemo(
+    () => (resources || []).reduce((sum, r) => sum + (r.leases?.length || 0), 0),
+    [resources]
+  );
+  const sortedAgents = useMemo(
+    () =>
+      [...(agents || [])].sort((a, b) => {
+        if (a.role !== b.role) return a.role === "supervisor" ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      }),
+    [agents]
+  );
+  const activeAgentObj =
+    sortedAgents.find((a) => a.name === selectedAgentName) || sortedAgents[0] || null;
+
+  useEffect(() => {
+    if (initialAgentName) {
+      setSelectedAgentName(initialAgentName);
+    }
+  }, [initialAgentName]);
+
   const navItems = [
+    { id: "agents", icon: "🤖", title: "Agents", sub: "Profiles, launchers & quotas", badge: sortedAgents.length || 0 },
     { id: "workflow", icon: "⚙", title: "Workflow", sub: "Review cap & DAG automation" },
+    { id: "rules", icon: "📜", title: "Protocol Rules", sub: `Rules v${rules?.version || 1} & proposals`, badge: pendingProposalCount, alert: pendingProposalCount > 0 },
+    { id: "resources", icon: "🔒", title: "Resources", sub: "Locks & port pools", badge: heldLeaseCount, alert: heldLeaseCount > 0 },
     { id: "restart", icon: "↻", title: "Restart & Runners", sub: "Stop timeout & detached mode" },
     { id: "reset", icon: "⚠", title: "Data & Reset", sub: "Selective cleanup · irreversible", danger: true },
     { id: "about", icon: "ℹ", title: "About", sub: "Version, license & repository" },
@@ -3777,8 +3865,15 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
                 onClick={() => setActiveTab(item.id)}
               >
                 <span className="settings-nav-title">
-                  <span>{item.icon}</span>
-                  <span>{item.title}</span>
+                  <span className="settings-nav-title-left">
+                    <span>{item.icon}</span>
+                    <span>{item.title}</span>
+                  </span>
+                  {item.badge > 0 && (
+                    <span className={item.alert ? "proposal-count-badge" : "msg-time"}>
+                      {item.badge}
+                    </span>
+                  )}
                 </span>
                 <span className="settings-nav-sub">{item.sub}</span>
               </button>
@@ -3786,6 +3881,81 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
           </nav>
 
           <div className="settings-detail">
+            {activeTab === "agents" && (
+              <>
+                <div className="settings-detail-head">
+                  <h3>Agents</h3>
+                  <p>Configure display names, model/tier profiles, runner launch commands, and quota overrides.</p>
+                </div>
+                {sortedAgents.length === 0 ? (
+                  <p className="rules-subtitle" style={{ margin: 0 }}>No agents registered yet.</p>
+                ) : (
+                  <>
+                    <div className="settings-agent-tabs">
+                      {sortedAgents.map((a) => (
+                        <button
+                          key={a.name}
+                          type="button"
+                          className={`settings-agent-tab ${activeAgentObj?.name === a.name ? "active" : ""}`}
+                          onClick={() => {
+                            setSelectedAgentName(a.name);
+                            setExpandRunnerOnce(false);
+                          }}
+                        >
+                          <span className={`agent-role ${a.role}`}>{a.role === "supervisor" ? "sup" : "wrk"}</span>
+                          <span>{agentLabel(a)}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {activeAgentObj && (
+                      <div className="settings-card">
+                        <AgentProfileModal
+                          key={activeAgentObj.name}
+                          agent={activeAgentObj}
+                          runnerConfig={runnerConfigs.find((rc) => rc.agent_name === activeAgentObj.name) || null}
+                          runnerStatus={runnerStatuses[activeAgentObj.name] || null}
+                          autoExpandRunner={expandRunnerOnce && activeAgentObj.name === initialAgentName}
+                          embedded
+                          onClose={onClose}
+                          onSaved={onAgentSaved}
+                          onRemoved={onAgentRemoved}
+                          onRunnersChanged={onRunnersChanged}
+                          onMessage={onMessageAgent}
+                          onOpenConsole={onOpenConsole}
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+
+            {activeTab === "rules" && (
+              <div className="settings-card">
+                <RulesModal
+                  rules={rules}
+                  proposals={proposals}
+                  agents={agents}
+                  embedded
+                  onClose={onClose}
+                  onSaved={onRulesSaved}
+                  onProposalUpdated={onProposalUpdated}
+                  onOpenEvidence={onOpenEvidence}
+                />
+              </div>
+            )}
+
+            {activeTab === "resources" && (
+              <div className="settings-card">
+                <ResourcesModal
+                  resources={resources}
+                  embedded
+                  onClose={onClose}
+                  onUpdated={onResourcesUpdated}
+                />
+              </div>
+            )}
+
             {activeTab === "workflow" && (
               <>
                 <div className="settings-detail-head">
@@ -4019,7 +4189,7 @@ function MaintenanceModal({ board, agents, rules, proposals, docsSynced, setting
   );
 }
 
-function ResourcesModal({ resources, onClose, onUpdated }) {
+function ResourcesModal({ resources, embedded = false, onClose, onUpdated }) {
   const [form, setForm] = useState({
     name: "",
     kind: "lease",
@@ -4097,9 +4267,8 @@ function ResourcesModal({ resources, onClose, onUpdated }) {
     }
   }
 
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+  const resBody = (
+    <>
         <div className="modal-header">
           <h2>Resources &amp; Port Pools</h2>
           <span className="milestone-badge">{resources.length} configured</span>
@@ -4229,12 +4398,23 @@ function ResourcesModal({ resources, onClose, onUpdated }) {
           </div>
 
           <div className="modal-actions">
-            <button type="button" className="btn" onClick={onClose}>Close</button>
+            {!embedded && <button type="button" className="btn" onClick={onClose}>Close</button>}
             <button type="submit" className="btn btn-primary" disabled={busy || !form.name.trim()}>
               {busy ? "Saving..." : "Save Resource"}
             </button>
           </div>
         </form>
+    </>
+  );
+
+  if (embedded) {
+    return <div className="settings-embedded">{resBody}</div>;
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+        {resBody}
       </div>
     </div>
   );
@@ -4792,9 +4972,7 @@ export default function App() {
   const [collapsedMsDone, setCollapsedMsDone] = useState({});
 
   const [showNewModal, setShowNewModal] = useState(false);
-  const [showRulesModal, setShowRulesModal] = useState(false);
   const [showMetricsModal, setShowMetricsModal] = useState(false);
-  const [showResourcesModal, setShowResourcesModal] = useState(false);
   const [showDagModal, setShowDagModal] = useState(false);
   const [showMaintModal, setShowMaintModal] = useState(false);
   const [maintInitTab, setMaintInitTab] = useState("workflow");
@@ -5365,7 +5543,7 @@ export default function App() {
       const target = String(ref).trim().toLowerCase();
       const found = allTasks.find((t) => String(t.id) === target || t.task_number.toLowerCase() === target);
       if (found) {
-        setShowRulesModal(false);
+        setShowMaintModal(false);
         setFlowTaskId(found.id);
       }
     },
@@ -5526,44 +5704,40 @@ export default function App() {
           <button type="button" className="btn" onClick={() => setShowMetricsModal(true)}>
             Metrics
           </button>
-          <button
-            type="button"
-            className={`btn ${resources.some((r) => (r.leases || []).length > 0) ? "btn-rules-stale" : ""}`}
-            onClick={() => setShowResourcesModal(true)}
-            title="Manage exclusive resource leases (SDKs, devices) and port pools"
-          >
-            🔒 Resources
-            {(() => {
-              const held = resources.reduce((sum, r) => sum + (r.leases?.length || 0), 0);
-              return held > 0 ? <span className="proposal-count-badge">{held}</span> : null;
-            })()}
-          </button>
-          <button
-            type="button"
-            className={`btn ${hasStaleAgent || pendingProposalCount > 0 ? "btn-rules-stale" : ""}`}
-            onClick={() => setShowRulesModal(true)}
-            title="View and edit live handshake rules and pending contract proposals"
-          >
-            Protocol Rules
-            <span className="rules-ver">v{rules?.version || 1}</span>
-            {rules?.has_overrides && <span title="Customized in DB"> ✎</span>}
-            {pendingProposalCount > 0 && <span className="proposal-count-badge">{pendingProposalCount}</span>}
-            {hasStaleAgent ? " ↻" : ""}
-          </button>
+          {(() => {
+            const held = resources.reduce((sum, r) => sum + (r.leases?.length || 0), 0);
+            if (held === 0) return null;
+            return (
+              <button
+                type="button"
+                className="btn btn-rules-stale"
+                onClick={() => {
+                  setMaintInitTab("resources");
+                  setShowMaintModal(true);
+                }}
+                title="View active resource leases & force release"
+              >
+                🔒 {held}
+              </button>
+            );
+          })()}
           <button type="button" className="btn btn-primary" onClick={() => setShowNewModal(true)}>
             + New Task
           </button>
           <button
             type="button"
-            className="icon-btn"
+            className={`icon-btn ${hasStaleAgent || pendingProposalCount > 0 ? "has-alert" : ""}`}
             onClick={() => {
-            setMaintInitTab("workflow");
-            setShowMaintModal(true);
-          }}
-            title="Settings, About & Data Maintenance"
-            aria-label="Settings, About and Maintenance"
+              setMaintInitTab(pendingProposalCount > 0 ? "rules" : "agents");
+              setEditingAgent(null);
+              setEditingAutoExpandRunner(false);
+              setShowMaintModal(true);
+            }}
+            title={`Settings (Agents, Workflow, Rules v${rules?.version || 1}, Resources, Restart, Reset, About)`}
+            aria-label="Settings"
           >
             ⚙
+            {pendingProposalCount > 0 && <span className="bell-count">{pendingProposalCount}</span>}
           </button>
         </div>
       </header>
@@ -5588,6 +5762,8 @@ export default function App() {
         onEditAgent={(a) => {
           setEditingAutoExpandRunner(false);
           setEditingAgent(a);
+          setMaintInitTab("agents");
+          setShowMaintModal(true);
         }}
         onTogglePause={handleToggleAgentPause}
         onStartRunner={async (name) => {
@@ -5597,6 +5773,8 @@ export default function App() {
             if (target) {
               setEditingAutoExpandRunner(true);
               setEditingAgent(target);
+              setMaintInitTab("agents");
+              setShowMaintModal(true);
             }
             return;
           }
@@ -5957,7 +6135,10 @@ export default function App() {
           agents={agents}
           onClose={() => setShowInbox(false)}
           onJumpTask={handleJumpTask}
-          onOpenProposals={() => setShowRulesModal(true)}
+          onOpenProposals={() => {
+            setMaintInitTab("rules");
+            setShowMaintModal(true);
+          }}
           onSendDirect={handleSendDirect}
           onDeleteDirect={handleDeleteDirect}
           onReplyTask={handleSendMessage}
@@ -5973,14 +6154,50 @@ export default function App() {
           agents={agents}
           rules={rules}
           proposals={proposals}
+          resources={resources}
+          runnerConfigs={runnerConfigs}
+          runnerStatuses={runnerStatuses}
           docsSynced={docsSynced}
           settings={settings}
           initialTab={maintInitTab}
+          initialAgentName={editingAgent?.name || ""}
+          autoExpandRunner={editingAutoExpandRunner}
           onSettingsSaved={(updated) => {
             setSettings(updated);
             loadBoard();
           }}
-          onClose={() => setShowMaintModal(false)}
+          onRulesSaved={(nextRules, nextAgents) => {
+            if (nextRules) setRules(nextRules);
+            if (nextAgents) setAgents(nextAgents);
+          }}
+          onProposalUpdated={(updated) => {
+            setProposals((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+          }}
+          onOpenEvidence={openEvidenceTask}
+          onResourcesUpdated={setResources}
+          onAgentSaved={(updated) => {
+            setAgents((prev) => prev.map((a) => (a.name === updated.name ? updated : a)));
+            setEditingAgent((cur) => (cur && cur.name === updated.name ? updated : cur));
+          }}
+          onAgentRemoved={(removedName) => {
+            setAgents((prev) => prev.filter((a) => a.name !== removedName));
+            setEditingAgent((cur) => (cur && cur.name === removedName ? null : cur));
+          }}
+          onRunnersChanged={async () => {
+            const rn = await fetchRunners();
+            if (rn.runners) setRunnerConfigs(rn.runners);
+            if (rn.statuses) setRunnerStatuses(rn.statuses);
+          }}
+          onMessageAgent={(name) => {
+            setInboxRecipient(name);
+            setInboxInitTab("direct");
+            setShowInbox(true);
+          }}
+          onOpenConsole={openAgentConsole}
+          onClose={() => {
+            setShowMaintModal(false);
+            setEditingAutoExpandRunner(false);
+          }}
           onResetDone={() => {
             hydratedActivityRef.current.clear();
             setActivityByTask({});
@@ -5991,36 +6208,7 @@ export default function App() {
 
       {showNewModal && <NewTaskModal onClose={() => setShowNewModal(false)} onCreated={() => {}} />}
 
-      {showRulesModal && (
-        <RulesModal
-          rules={rules}
-          proposals={proposals}
-          agents={agents}
-          onClose={() => setShowRulesModal(false)}
-          onSaved={(nextRules, nextAgents) => {
-            if (nextRules) setRules(nextRules);
-            if (nextAgents) setAgents(nextAgents);
-          }}
-          onOpenSettings={(tab) => {
-            setMaintInitTab(tab || "workflow");
-            setShowMaintModal(true);
-          }}
-          onProposalUpdated={(updated) => {
-            setProposals((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
-          }}
-          onOpenEvidence={openEvidenceTask}
-        />
-      )}
-
       {showMetricsModal && <MetricsModal onClose={() => setShowMetricsModal(false)} />}
-
-      {showResourcesModal && (
-        <ResourcesModal
-          resources={resources}
-          onClose={() => setShowResourcesModal(false)}
-          onUpdated={setResources}
-        />
-      )}
 
       {showDagModal && (
         <DagModal
@@ -6039,37 +6227,6 @@ export default function App() {
           task={flowTask}
           nowMs={nowMs}
           onClose={() => setFlowTaskId(null)}
-        />
-      )}
-
-      {editingAgent && (
-        <AgentProfileModal
-          agent={editingAgent}
-          runnerConfig={runnerConfigs.find((rc) => rc.agent_name === editingAgent.name) || null}
-          runnerStatus={runnerStatuses[editingAgent.name] || null}
-          autoExpandRunner={editingAutoExpandRunner}
-          onClose={() => {
-            setEditingAgent(null);
-            setEditingAutoExpandRunner(false);
-          }}
-          onRunnersChanged={async () => {
-            const rn = await fetchRunners();
-            if (rn.runners) setRunnerConfigs(rn.runners);
-            if (rn.statuses) setRunnerStatuses(rn.statuses);
-          }}
-          onMessage={(name) => {
-            setInboxRecipient(name);
-            setInboxInitTab("direct");
-            setShowInbox(true);
-          }}
-          onOpenConsole={openAgentConsole}
-          onSaved={(updated) => {
-            setAgents((prev) => prev.map((a) => (a.name === updated.name ? updated : a)));
-            setEditingAgent((cur) => (cur && cur.name === updated.name ? updated : cur));
-          }}
-          onRemoved={(removedName) => {
-            setAgents((prev) => prev.filter((a) => a.name !== removedName));
-          }}
         />
       )}
 
