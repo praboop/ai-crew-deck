@@ -4404,6 +4404,68 @@ function parseConsoleBlocks(lines) {
       continue;
     }
 
+    // Copilot CLI token / credit summaries
+    const copilotTokens = trimmed.match(/^Tokens\s+(↑.+)$/);
+    if (copilotTokens) {
+      lastTokens = copilotTokens[1].trim();
+      blocks.push({ type: "tokens", id: `b-${blocks.length}`, value: lastTokens });
+      i += 1;
+      continue;
+    }
+    const copilotCredits = trimmed.match(/^AI Credits\s+(.+)$/);
+    if (copilotCredits) {
+      blocks.push({ type: "tokens", id: `b-${blocks.length}`, value: `AI Credits: ${copilotCredits[1].trim()}` });
+      i += 1;
+      continue;
+    }
+
+    // Copilot CLI tool call: "● tool_name (MCP: ...)"
+    const bulletTool = trimmed.match(/^●\s+(.+)$/);
+    if (bulletTool) {
+      const rest = bulletTool[1];
+      const nameMatch = rest.match(/^([A-Za-z0-9_.-]+(?:\s*\([^)]*\))?)/);
+      const label = nameMatch ? nameMatch[1].trim() : rest.slice(0, 64);
+      const isFail = /error|denied|failed/i.test(rest);
+      blocks.push({
+        type: "mcp",
+        id: `b-${blocks.length}`,
+        name: label,
+        status: isFail ? "error" : "done",
+      });
+      i += 1;
+      continue;
+    }
+
+    // Copilot CLI shell block: "$ Shell ..." followed by indented output lines
+    if (/^\$\s+/.test(trimmed)) {
+      const header = trimmed.slice(2).trim().slice(0, 96);
+      const cmdLines = [trimmed.slice(2).trim()];
+      i += 1;
+      while (
+        i < lines.length &&
+        (lines[i].trim() === "" || /^ {2,}/.test(lines[i])) &&
+        !/^\s*[●$]\s+/.test(lines[i]) &&
+        !/^\s*(Tokens|AI Credits|Changes|Resume)\s{2,}/.test(lines[i]) &&
+        !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[/.test(lines[i]) &&
+        !lines[i].startsWith("[board] ")
+      ) {
+        cmdLines.push(lines[i]);
+        i += 1;
+      }
+      const tail = cmdLines.slice(-6).join("\n");
+      const failed = /failed with exit code [1-9]|_EXIT=[1-9]|Access is denied|FAILURE:/i.test(cmdLines.join("\n"));
+      const exitMatch = tail.match(/(Failed with exit code \d+|Exited with code \d+|EXIT_CODES[^\n]*)/i);
+      blocks.push({
+        type: "exec",
+        id: `b-${blocks.length}`,
+        header,
+        result: exitMatch ? exitMatch[1].trim() : "",
+        failed,
+        body: cmdLines.join("\n"),
+      });
+      continue;
+    }
+
     if (trimmed.startsWith("mcp: ")) {
       const rest = trimmed.slice(5);
       const isStart = rest.endsWith(" started");
@@ -4477,6 +4539,36 @@ function parseConsoleBlocks(lines) {
 
     if (trimmed === "") {
       i += 1;
+      continue;
+    }
+    // Unindented prose lines from Copilot/generic CLIs become thought cards
+    // (skip Changes/Resume metadata lines and raw indented stdout).
+    if (
+      !/^ {2,}/.test(line) &&
+      !/^(Changes|Resume)\s{2,}/.test(trimmed) &&
+      !/^[│┌┐└┘├┤┬┴┼─]+/.test(trimmed)
+    ) {
+      const msgLines = [line];
+      i += 1;
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        !/^ {2,}/.test(lines[i]) &&
+        !/^\s*[●$]\s+/.test(lines[i]) &&
+        !/^\s*(Tokens|AI Credits|Changes|Resume)\s{2,}/.test(lines[i]) &&
+        !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[/.test(lines[i]) &&
+        !lines[i].startsWith("[board] ") &&
+        !["codex", "exec", "tokens used"].includes(lines[i].trim()) &&
+        !lines[i].trim().startsWith("mcp: ")
+      ) {
+        msgLines.push(lines[i]);
+        i += 1;
+      }
+      const text = msgLines.join("\n").trim();
+      if (text) {
+        lastThought = text;
+        blocks.push({ type: "thought", id: `b-${blocks.length}`, text });
+      }
       continue;
     }
     pushRaw(line);
