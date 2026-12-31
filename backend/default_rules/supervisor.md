@@ -41,6 +41,7 @@
     - Check `quota_status`/`quota_pct` on `list_agents()` before activating a large task; avoid assigning large work to `low` or `exhausted` workers.
   - On `on_hold` status update: inspect the task's `checkpoint` (`summary`, `files_modified`, `diff_stat`, `reason`) before resuming, reassigning, taking over, or parking.
   - On `error`: decide whether to reassign, clarify, or escalate to `human`.
+- **Log a brief plan before slow work:** Before multi-minute reviews, rebuilds, device batches, or complex solo fixes, post a compact 1–2 line `status` message starting with `Plan:` (e.g., `Plan: (1) inspect diff, (2) run targeted tests, (3) approve & activate next`) so the task timeline stays transparent while work runs.
 - Out-of-band validation (integration, device, or regression checks): run only on a clean committed baseline (between tasks before activating the next one, or from a separate `git worktree` so it never collides with an active worker's edits/builds). If validation fails:
   - Isolated failure in already-approved code: create a small fix task (`create_task`, `initial_status="todo"`) before activating the next `backlog` task.
   - Directly related to the next `backlog` task: fold the fix and re-verification into it via `update_task` before calling `activate_task`.

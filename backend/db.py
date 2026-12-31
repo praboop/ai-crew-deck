@@ -581,7 +581,18 @@ def init_db() -> None:
                         "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
                         (DEFAULT_RULES["worker"], next_v, now),
                     )
-            if sup_row and "Supervisor handoff / failback" not in sup_row["content"] and "max_consult_rounds" in sup_row["content"]:
+            if sup_row and "Log a brief plan before slow work" not in sup_row["content"] and "Supervisor handoff / failback" in sup_row["content"]:
+                next_v = max(r["version"] for r in existing_rules) + 1
+                conn.execute(
+                    "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
+                    (DEFAULT_RULES["supervisor"], next_v, now),
+                )
+                if worker_row and 'note="Plan:' not in worker_row["content"] and 'model="<your-model-id>"' in worker_row["content"]:
+                    conn.execute(
+                        "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'worker'",
+                        (DEFAULT_RULES["worker"], next_v, now),
+                    )
+            elif sup_row and "Supervisor handoff / failback" not in sup_row["content"] and "max_consult_rounds" in sup_row["content"]:
                 next_v = max(r["version"] for r in existing_rules) + 1
                 conn.execute(
                     "UPDATE protocol_rules SET content = ?, version = ?, updated_at = ? WHERE scope = 'supervisor'",
