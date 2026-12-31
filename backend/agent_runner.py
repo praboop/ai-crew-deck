@@ -528,10 +528,13 @@ def _parse_iso_utc(value: str | None) -> datetime | None:
 SUPERVISOR_ACTIONABLE_KINDS = {"review_request", "question", "answer", "error"}
 
 
-def _is_supervisor_actionable(msg: dict[str, Any]) -> bool:
+def _is_supervisor_actionable(msg: dict[str, Any], agent_name: str = "") -> bool:
     kind = (msg.get("kind") or "").strip().lower()
     sender = (msg.get("from_agent") or "").strip().lower()
+    recipient = (msg.get("to_agent") or "").strip().lower()
     if sender == "human" or kind in SUPERVISOR_ACTIONABLE_KINDS:
+        return True
+    if kind == "delegate" and agent_name and recipient == agent_name.strip().lower():
         return True
     if kind == "status":
         body_low = (msg.get("body") or "").lower()
@@ -1741,7 +1744,7 @@ def _run_supervisor_loop(
             log("INFO", f"Direct message received from {dm.get('from_agent', 'human')}: {str(dm.get('body', ''))[:160]}")
 
         messages = data.get("messages", [])
-        actionable = [m for m in messages if _is_supervisor_actionable(m)]
+        actionable = [m for m in messages if _is_supervisor_actionable(m, args.agent)]
 
         if actionable:
             for msg in actionable:
