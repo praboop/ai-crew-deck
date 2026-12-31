@@ -1550,9 +1550,60 @@ def update_agent_profile(
         return _enrich_agent(updated, version)
 
 
-def delete_agent(name: str) -> bool:
+def get_agent_delete_impact(name: str) -> dict[str, Any]:
     clean_name = name.strip()
     with get_conn() as conn:
+        _purge_expired_leases_conn(conn, utc_now())
+        assigned_rows = conn.execute(
+            """
+            SELECT id, task_number, status
+            FROM tasks
+            WHERE assigned_agent = ? AND status NOT IN ('done', 'failed')
+            ORDER BY id ASC
+            """,
+            (clean_name,),
+        ).fetchall()
+        source_rows = conn.execute(
+            """
+            SELECT id, task_number, status
+            FROM tasks
+            WHERE source_agent = ? AND status NOT IN ('done', 'failed')
+            ORDER BY id ASC
+            """,
+            (clean_name,),
+        ).fetchall()
+        lease_rows = conn.execute(
+            """
+            SELECT resource_name, task_id
+            FROM resource_leases
+            WHERE holder_agent = ?
+            ORDER BY id ASC
+            """,
+            (clean_name,),
+        ).fetchall()
+        rc_row = conn.execute(
+            "SELECT agent_name FROM runner_configs WHERE agent_name = ?",
+            (clean_name,),
+        ).fetchone()
+        assigned_open = [_row_to_dict(r) for r in assigned_rows]
+        source_open = [_row_to_dict(r) for r in source_rows]
+        active_statuses = {"in_progress", "in_review", "changes_requested", "needs_info", "on_hold"}
+        assigned_active = [t for t in assigned_open if t["status"] in active_statuses]
+        return {
+            "agent": clean_name,
+            "assigned_open_tasks": assigned_open,
+            "assigned_active_tasks": assigned_active,
+            "source_open_tasks": source_open,
+            "active_leases": [_row_to_dict(r) for r in lease_rows],
+            "has_runner_config": rc_row is not None,
+        }
+
+
+def delete_agent(name: str, *, remove_runner: bool = True) -> bool:
+    clean_name = name.strip()
+    with get_conn() as conn:
+        if remove_runner:
+            conn.execute("DELETE FROM runner_configs WHERE agent_name = ?", (clean_name,))
         cur = conn.execute("DELETE FROM agents WHERE name = ?", (clean_name,))
         return cur.rowcount > 0
 

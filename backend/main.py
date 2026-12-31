@@ -1108,14 +1108,72 @@ def update_agent_profile(name: str, payload: AgentProfileUpdateRequest):
     return {"agent": agent}
 
 
+def _full_agent_delete_impact(name: str) -> dict[str, Any]:
+    impact = db.get_agent_delete_impact(name)
+    r_status = runner_manager.status_for(name)
+    presence = hub.hydrate_agent_presence({"name": name, "last_seen_at": None}) or {}
+    impact["runner_running"] = bool(r_status.get("running"))
+    impact["runner_pid"] = r_status.get("pid")
+    impact["presence_connected"] = bool(presence.get("presence_connected"))
+    impact["busy"] = bool(presence.get("busy"))
+    impact["busy_task_number"] = presence.get("busy_task_number") or ""
+    blockers: list[str] = []
+    if impact["runner_running"]:
+        blockers.append(f"managed runner running (pid={impact['runner_pid']})")
+    if impact["busy"]:
+        label = f" on {impact['busy_task_number']}" if impact["busy_task_number"] else ""
+        blockers.append(f"CLI actively executing{label}")
+    elif impact["presence_connected"]:
+        blockers.append("agent is currently connected online")
+    if impact["active_leases"]:
+        names = ", ".join(sorted({l["resource_name"] for l in impact["active_leases"]}))
+        blockers.append(f"holds resource lease(s): {names}")
+    if impact["assigned_open_tasks"]:
+        tnums = ", ".join(f"{t['task_number']} ({t['status']})" for t in impact["assigned_open_tasks"][:5])
+        extra = f" +{len(impact['assigned_open_tasks']) - 5} more" if len(impact["assigned_open_tasks"]) > 5 else ""
+        blockers.append(f"assigned open task(s): {tnums}{extra}")
+    if impact["source_open_tasks"]:
+        tnums = ", ".join(f"{t['task_number']} ({t['status']})" for t in impact["source_open_tasks"][:5])
+        extra = f" +{len(impact['source_open_tasks']) - 5} more" if len(impact["source_open_tasks"]) > 5 else ""
+        blockers.append(f"source supervisor of open task(s): {tnums}{extra}")
+    impact["blockers"] = blockers
+    impact["safe_to_delete"] = len(blockers) == 0
+    return impact
+
+
+@app.get("/api/agents/{name}/delete-impact")
+def get_agent_delete_impact(name: str):
+    return _full_agent_delete_impact(name)
+
+
 @app.delete("/api/agents/{name}")
-def delete_agent(name: str):
-    if not db.delete_agent(name):
+def delete_agent(
+    name: str,
+    force: bool = Query(False),
+    remove_runner: bool = Query(True),
+):
+    impact = _full_agent_delete_impact(name)
+    if not impact["safe_to_delete"] and not force:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": f"Cannot delete '{name}' safely: " + "; ".join(impact["blockers"]) + ". Pass force=true to override.",
+                "impact": impact,
+            },
+        )
+    if impact["runner_running"]:
+        runner_manager.stop(name)
+    released = db.release_agent_leases(name)
+    if not db.delete_agent(name, remove_runner=remove_runner):
         raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
     hub.clear_presence(name)
     hub.clear_console(name)
+    if released > 0:
+        _broadcast_resources_updated(wake_waiters=True)
     hub.broadcast("agent_removed", {"name": name})
-    return {"ok": True, "name": name}
+    if remove_runner or impact["runner_running"]:
+        hub.broadcast("runners_updated", _runners_payload())
+    return {"ok": True, "name": name, "removed_runner": remove_runner, "released_leases": released}
 
 
 @app.post("/api/agents/{name}/console")

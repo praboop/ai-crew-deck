@@ -9,6 +9,7 @@ import {
   deleteResource,
   fetchActivity,
   fetchAgentConsole,
+  fetchAgentDeleteImpact,
   fetchBoard,
   fetchMetrics,
   fetchResources,
@@ -1377,6 +1378,10 @@ function AgentProfileModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [deleteImpact, setDeleteImpact] = useState(null);
+  const [loadingImpact, setLoadingImpact] = useState(false);
+  const [forceRemove, setForceRemove] = useState(false);
+  const [removeRunnerCfg, setRemoveRunnerCfg] = useState(true);
   const [runnerOpen, setRunnerOpen] = useState(() => autoExpandRunner || !!(runnerConfig?.cmd || runnerConfig?.workspace));
   const [rcForm, setRcForm] = useState(() => ({
     workspace: runnerConfig?.workspace || "",
@@ -1504,18 +1509,38 @@ function AgentProfileModal({
     }
   }
 
-  async function handleRemove() {
-    if (!confirmRemove) {
-      setConfirmRemove(true);
-      setTimeout(() => setConfirmRemove(false), 3500);
-      return;
+  async function openRemoveConfirm() {
+    setConfirmRemove(true);
+    setForceRemove(false);
+    setRemoveRunnerCfg(true);
+    setLoadingImpact(true);
+    setError("");
+    try {
+      const impact = await fetchAgentDeleteImpact(agent.name);
+      setDeleteImpact(impact);
+    } catch (err) {
+      // Fallback for older running backend without /delete-impact
+      setDeleteImpact({
+        safe_to_delete: true,
+        blockers: [],
+        has_runner_config: !!(runnerConfig?.cmd || runnerConfig?.workspace),
+      });
+      setError(`Could not run full safety check (${err.message}).`);
+    } finally {
+      setLoadingImpact(false);
     }
+  }
+
+  async function handleConfirmRemove() {
+    const needsForce = deleteImpact && !deleteImpact.safe_to_delete;
+    if (needsForce && !forceRemove) return;
     setSaving(true);
     setError("");
     try {
-      await deleteAgent(agent.name);
+      await deleteAgent(agent.name, { force: !!needsForce, removeRunner: removeRunnerCfg });
+      await onRunnersChanged?.();
       onRemoved(agent.name);
-      onClose();
+      if (!embedded) onClose();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1821,15 +1846,84 @@ function AgentProfileModal({
           )}
         </div>
 
+        {confirmRemove && (
+          <div className="reset-warn" style={{ marginTop: 12, marginBottom: 4, display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <strong>Remove agent <code>{agent.name}</code>?</strong>
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => setConfirmRemove(false)}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+            </div>
+            {loadingImpact ? (
+              <span style={{ fontSize: 12 }}>Checking active tasks, runner state, and leases...</span>
+            ) : (
+              <>
+                {deleteImpact?.blockers?.length > 0 ? (
+                  <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12 }}>
+                    {deleteImpact.blockers.map((b) => (
+                      <li key={b}>{b}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <span style={{ fontSize: 12 }}>
+                    Safe to remove: no running runner, active leases, or open tasks.
+                  </span>
+                )}
+                <span style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
+                  Completed task history and messages are always preserved.
+                </span>
+                {deleteImpact?.has_runner_config && (
+                  <label className="reset-check" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={removeRunnerCfg}
+                      onChange={(e) => setRemoveRunnerCfg(e.target.checked)}
+                    />
+                    <span>Also delete saved runner launch config</span>
+                  </label>
+                )}
+                {deleteImpact && !deleteImpact.safe_to_delete && (
+                  <label className="reset-ack" style={{ margin: 0, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={forceRemove}
+                      onChange={(e) => setForceRemove(e.target.checked)}
+                    />
+                    <span>Force remove (stops runner if running, releases leases, leaves open task history intact)</span>
+                  </label>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button type="button" className="btn" onClick={() => setConfirmRemove(false)} disabled={saving}>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={handleConfirmRemove}
+                    disabled={saving || (deleteImpact && !deleteImpact.safe_to_delete && !forceRemove)}
+                  >
+                    {saving ? "Removing..." : "Delete Agent"}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         <div className="modal-actions">
           <button
             type="button"
             className={`btn ${confirmRemove ? "btn-danger" : ""}`}
-            onClick={handleRemove}
-            disabled={saving}
+            onClick={openRemoveConfirm}
+            disabled={saving || confirmRemove}
             style={{ marginRight: "auto" }}
           >
-            {confirmRemove ? "Confirm Remove" : "Remove"}
+            Remove Agent
           </button>
           {agent.profile_overridden && (
             <button type="button" className="btn" onClick={() => handleSave(true)} disabled={saving}>

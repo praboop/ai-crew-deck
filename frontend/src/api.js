@@ -107,13 +107,33 @@ export async function saveAgentProfile(agentName, payload) {
   return res.json();
 }
 
-export async function deleteAgent(agentName) {
-  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}`, {
+export async function fetchAgentDeleteImpact(agentName) {
+  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/delete-impact`);
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Failed to inspect agent delete impact (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function deleteAgent(agentName, { force = false, removeRunner = true } = {}) {
+  const qs = new URLSearchParams({
+    force: force ? "true" : "false",
+    remove_runner: removeRunner ? "true" : "false",
+  });
+  const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}?${qs.toString()}`, {
     method: "DELETE",
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `Failed to remove agent (${res.status})`);
+    try {
+      const parsed = JSON.parse(text);
+      const msg = parsed?.detail?.message || parsed?.detail || text;
+      throw new Error(msg);
+    } catch (e) {
+      if (e instanceof SyntaxError) throw new Error(text || `Failed to remove agent (${res.status})`);
+      throw e;
+    }
   }
   return res.json();
 }
