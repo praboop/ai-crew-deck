@@ -621,6 +621,7 @@ class AgentRegisterRequest(BaseModel):
 
 
 class AgentProfileUpdateRequest(BaseModel):
+    display_name: str | None = Field(None, max_length=60)
     model: str | None = None
     tier: str | None = None
     capabilities: str | list[str] | None = None
@@ -1085,6 +1086,7 @@ def update_agent_profile(name: str, payload: AgentProfileUpdateRequest):
     try:
         agent = db.update_agent_profile(
             name,
+            display_name=payload.display_name,
             model=payload.model,
             tier=payload.tier,
             capabilities=payload.capabilities,

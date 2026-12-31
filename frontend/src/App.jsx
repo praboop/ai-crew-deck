@@ -1333,6 +1333,11 @@ function WorktreeModal({ milestone, onClose, onSaved }) {
   );
 }
 
+function agentLabel(a) {
+  const dn = (a?.display_name || "").trim();
+  return dn || a?.name || "";
+}
+
 function AgentProfileModal({
   agent,
   runnerConfig,
@@ -1345,6 +1350,7 @@ function AgentProfileModal({
   onOpenConsole,
   onRunnersChanged,
 }) {
+  const [displayName, setDisplayName] = useState(agent.display_name || "");
   const [model, setModel] = useState(agent.model || "");
   const [tier, setTier] = useState(agent.tier || "");
   const [capabilities, setCapabilities] = useState((agent.capabilities || []).join(", "));
@@ -1509,6 +1515,7 @@ function AgentProfileModal({
     setError("");
     try {
       const res = await saveAgentProfile(agent.name, {
+        display_name: displayName,
         model,
         tier,
         capabilities,
@@ -1528,7 +1535,14 @@ function AgentProfileModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>Agent Profile: {agent.name}</h2>
+          <h2>
+            Agent Profile: {agentLabel(agent)}
+            {agent.display_name && agent.display_name !== agent.name && (
+              <span className="msg-time" style={{ marginLeft: 8, fontWeight: 500, fontFamily: "var(--mono)" }}>
+                ({agent.name})
+              </span>
+            )}
+          </h2>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {onOpenConsole && (
               <button
@@ -1565,6 +1579,16 @@ function AgentProfileModal({
         </p>
         {error && <div className="error-banner">{error}</div>}
         <div className="form-grid">
+          <div className="form-field" style={{ gridColumn: "1 / -1" }}>
+            <label>Display Name <span className="msg-time" style={{ fontWeight: 400 }}>(UI label only — internal ID stays <code>{agent.name}</code>)</span></label>
+            <input
+              type="text"
+              maxLength={60}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder={agent.name}
+            />
+          </div>
           <div className="form-field">
             <label>Model</label>
             <input
@@ -2547,8 +2571,9 @@ function AgentStrip({
         >
           <span className={`agent-presence-dot ${presence.status}`} title={presence.label} />
           <div className="agent-popover-meta">
-            <strong>{a.name}</strong>
+            <strong>{agentLabel(a)}</strong>
             <span>
+              {a.display_name && a.display_name !== a.name ? `${a.name} · ` : ""}
               {a.role}
               {a.model ? ` · ${a.model}` : ""}
               {a.tier ? ` · ${a.tier}` : ""}
@@ -2618,7 +2643,8 @@ function AgentStrip({
         const canStartHere = !rInfo.running && !a.presence_connected && onStartRunner;
         const qStatus = a.quota_status || "ok";
         const untilShort = formatUntilShort(a.unavailable_until, nowMs);
-        const tooltip = `${presence.label} · ${a.role}${a.model ? ` · ${a.model}` : ""}${a.tier ? ` (${a.tier})` : ""} · rules v${a.rules_version_seen}${a.rules_up_to_date ? " ✓" : " (update pending)"} · quota: ${qStatus}${a.quota_pct != null ? ` ${a.quota_pct}%` : ""}${untilShort ? ` until ${untilShort}` : ""}${a.paused ? " · paused" : ""}${a.profile_overridden ? " · custom override" : ""}\nClick to edit profile & quota`;
+        const label = agentLabel(a);
+        const tooltip = `${presence.label}${a.display_name && a.display_name !== a.name ? ` · ID: ${a.name}` : ""} · ${a.role}${a.model ? ` · ${a.model}` : ""}${a.tier ? ` (${a.tier})` : ""} · rules v${a.rules_version_seen}${a.rules_up_to_date ? " ✓" : " (update pending)"} · quota: ${qStatus}${a.quota_pct != null ? ` ${a.quota_pct}%` : ""}${untilShort ? ` until ${untilShort}` : ""}${a.paused ? " · paused" : ""}${a.profile_overridden ? " · custom override" : ""}\nClick to edit profile & quota`;
         return (
           <div key={a.name} className="agent-chip-group">
             <button
@@ -2628,7 +2654,7 @@ function AgentStrip({
               onClick={() => onEditAgent(a)}
             >
               <span className={`agent-presence-dot ${presence.status}`} aria-label={presence.label} />
-              <span className="agent-name">{a.name}</span>
+              <span className="agent-name">{label}</span>
               {a.paused && <span className="agent-chip-flag paused">paused</span>}
               {qStatus !== "ok" && <span className={`agent-chip-flag ${qStatus}`}>{qStatus}</span>}
               {!a.rules_up_to_date && <span className="agent-sync stale" title="Rules update pending">↻</span>}

@@ -353,6 +353,8 @@ def _ensure_extra_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE agents ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;")
     if "paused_note" not in agent_cols:
         conn.execute("ALTER TABLE agents ADD COLUMN paused_note TEXT NOT NULL DEFAULT '';")
+    if "display_name" not in agent_cols:
+        conn.execute("ALTER TABLE agents ADD COLUMN display_name TEXT NOT NULL DEFAULT '';")
 
     dm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(direct_messages)").fetchall()}
     if dm_cols and "reply_to_id" not in dm_cols:
@@ -418,6 +420,7 @@ def init_db() -> None:
                 name TEXT PRIMARY KEY,
                 role TEXT NOT NULL CHECK(role IN ('supervisor','worker')),
                 rules_version_seen INTEGER NOT NULL DEFAULT 0,
+                display_name TEXT NOT NULL DEFAULT '',
                 model TEXT NOT NULL DEFAULT '',
                 tier TEXT NOT NULL DEFAULT '',
                 capabilities TEXT NOT NULL DEFAULT '',
@@ -803,6 +806,7 @@ def _hydrate_task(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def _hydrate_agent(d: dict[str, Any], current_version: int) -> dict[str, Any]:
+    d["display_name"] = (d.get("display_name") or "").strip()
     d["rules_up_to_date"] = d["rules_version_seen"] >= current_version
     d["capabilities"] = _parse_tags(d.get("capabilities"))
     d["profile_overridden"] = bool(d.get("profile_overridden", 0))
@@ -1508,6 +1512,7 @@ def register_agent(
 def update_agent_profile(
     name: str,
     *,
+    display_name: str | None = None,
     model: str | None = None,
     tier: str | None = None,
     capabilities: str | list[str] | None = None,
@@ -1523,6 +1528,8 @@ def update_agent_profile(
         if not existing:
             raise LookupError(f"Agent '{clean_name}' not found")
 
+        existing_display = existing["display_name"] if "display_name" in existing.keys() else ""
+        new_display = display_name.strip()[:60] if display_name is not None else (existing_display or "")
         new_model = model.strip() if model is not None else existing["model"]
         new_tier = clean_tier if clean_tier is not None else existing["tier"]
         new_caps = _join_tags(capabilities) if capabilities is not None else existing["capabilities"]
@@ -1532,10 +1539,10 @@ def update_agent_profile(
         conn.execute(
             """
             UPDATE agents
-            SET model = ?, tier = ?, capabilities = ?, notes = ?, profile_overridden = ?
+            SET display_name = ?, model = ?, tier = ?, capabilities = ?, notes = ?, profile_overridden = ?
             WHERE name = ?
             """,
-            (new_model, new_tier, new_caps, new_notes, override_flag, clean_name),
+            (new_display, new_model, new_tier, new_caps, new_notes, override_flag, clean_name),
         )
         version = _current_rules_version(conn)
         updated = conn.execute("SELECT * FROM agents WHERE name = ?", (clean_name,)).fetchone()
