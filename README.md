@@ -5,12 +5,12 @@
 </p>
 
 <p align="center">
-  <strong>One deck to coordinate a crew of AI agents.</strong>
+  <strong>Give your AI agents a milestone. Come back to reviewed, tested code.</strong>
 </p>
 
-A lightweight, general-purpose local task board where a **supervisor** AI agent delegates detailed tasks to one or more **worker** agents, exchanges clarifying questions and answers, runs a review loop, and streams the full conversation live to a web UI.
+Coordinate Claude, Codex, Copilot and other coding agents with automated reviews, dependency management, resource isolation and recovery from interruptions.
 
-Works with any MCP-compatible or HTTP-capable agents—coding, research, QA, documentation, or automation workflows.
+A lightweight, general-purpose local task board where a **supervisor** AI agent delegates detailed tasks to one or more **worker** agents, exchanges clarifying questions and answers, runs a review loop, and streams the full conversation live to a web UI.
 
 ![AICrewDeck high-level overview](docs/images/overview.jpg)
 
@@ -36,17 +36,17 @@ Running multiple AI agents by hand quickly breaks down in practice:
 - **Enforced Review Loop** — Workers submit completed work for review; the supervisor reviews and approves tasks to done (with optional human override), and a configurable round limit escalates stuck loops to you. → [AGENTS.md §2](AGENTS.md#2-task-lifecycle--enforced-review-loop) · [State Diagram](docs/architecture.md#2-task-lifecycle-state-diagram)
 - **Backlog Queue & Continuous Execution** — Queue an entire milestone upfront so workers tackle tasks in order, and swap in a fresh supervisor session at any time without losing context. → [AGENTS.md §3](AGENTS.md#3-backlog-queue-relevance-checks--sticky-supervisor-loop)
 - **Self-Improving Rules & Approvals** — Edit collaboration rules live in the UI and review/approve agent-proposed rule updates backed by evidence from past tasks. → [AGENTS.md §4](AGENTS.md#4-dynamic-protocol-rules--contract-proposals)
-- **Agent Profiles, Live Presence & Metrics** — See online/offline state in ~3 seconds via lightweight zero-token SSE presence, edit model/tier/capabilities, keep top-bar order sticky (supervisors first), and route tasks using real historical performance. → [AGENTS.md §5](AGENTS.md#5-agent-profiles-live-presence-dots--performance-metrics)
-- **Zero-Idle CLI Runner & Live Console (`>_`)** — Keep any CLI worker or rotating supervisor listening continuously with zero idle tokens, `--cmd-timeout` hang protection, and a browser **Live Console** (`Structured | Raw`, pinned latest status, ANSI cleanup). → [AGENTS.md §6](AGENTS.md#6-persistent-cli-runner-backendagent_runnerpy)
+- **Agent Profiles, Live Presence & Metrics** — See online/offline state in ~3 seconds via lightweight zero-token SSE presence, live pulsing **Working vs. Idle** indicators, optional display names, guarded agent removal, sticky top-bar order (supervisors first), and a rich Metrics view (KPI strip, median active time, friction tags, Tag × Agent matrix). → [AGENTS.md §5](AGENTS.md#5-agent-profiles-live-presence-dots--performance-metrics)
+- **Zero-Idle CLI Runner & Live Console (`>_`)** — Keep any CLI worker or rotating supervisor listening continuously with zero idle tokens, `--cmd-timeout` hang protection, and a browser **Live Console** (`Structured | Raw`, pinned latest status, bullet tool calls, shell blocks, token summaries, ANSI cleanup). → [AGENTS.md §6](AGENTS.md#6-persistent-cli-runner-backendagent_runnerpy)
 - **Automatic Checkpoints & Recovery** — Interrupted or crashed tasks pause safely with modified file tracking so workers or supervisors can pick up right where they left off. → [AGENTS.md §7](AGENTS.md#7-checkpoints--on_hold-recovery)
 - **Board & Per-Agent Pause / Resume** — Pause the entire board or just one agent (workers finish their current task then hold and resync on resume; paused supervisors stop dispatching new tasks while workers continue). → [AGENTS.md §8](AGENTS.md#8-graceful-pause--resume-board--per-agent)
 - **Quota Resilience & Recovery** — Detect quota exhaustion, keep alerts deduplicated to one message per outage, require a supervisor action ack, respect exact retry timestamps, and probe lightly with `ping → pong` until healthy (or let you resume/reassign in one click). → [AGENTS.md §9](AGENTS.md#9-quota-exhaustion-deduplicated-alerts--ping--pong-probe-recovery)
 - **Isolated Parallel Git Worktrees** — Automatically give each task its own sibling folder and branch so multiple workers can build in parallel, then rebase, fast-forward merge, and clean up on approval (alerting the supervisor on conflicts). → [AGENTS.md §10](AGENTS.md#10-managed-per-task-git-worktrees) · [Sequence Diagram](docs/architecture.md#3-parallel-per-task-worktree--merge-sequence)
 - **Master–Detail Cockpit UI & Multi-Agent Grid** — Keep active tasks pinned in a clean side-by-side workspace with completed work collapsed, switch between single focus and a responsive grid when multiple tasks run at once, and persist your view preferences locally. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
-- **Unified Threaded Messages (`🔔`)** — Track task escalations and `human ↔ agent` direct messages together in one closable-thread drawer (`Open | Needs Action | Closed`) with `#id` / `DM #id` labels, inline replies, `Clear resolved`, delete for queued notes, and calm bell counts that exclude pure status FYIs. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
-- **About & Selective Maintenance Reset** — Clear only what you choose (tasks, direct messages, agents, rules, or settings) from the `⚙` maintenance modal, with smart warnings when tasks are unfinished or milestone docs haven't been synced yet. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **Unified Threaded Messages (`🔔`)** — Track task escalations and `human ↔ agent` direct messages together in one closable-thread drawer (`Open | Needs Action | Closed`) with a 1-click vertical agent rail, `#id` / `DM #id` labels, inline replies, `Clear resolved`, delete for queued notes, and calm bell counts that exclude pure status FYIs. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
+- **Two-Pane Settings & Selective Maintenance Reset (`⚙`)** — Manage agents (inline add, profiles, runner configs, quotas, guarded delete), workflow settings (including bounded peer consults), protocol rules, resources, runner restart modes (`graceful` / `detached`), selective resets (with unfinished/`[docs_synced]` warnings), and About details in one modal. → [AGENTS.md §1](AGENTS.md#1-core-board-persistence--live-transport) · [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
 - **Duration Badges & Flow Diagrams** — View active/total durations on every task and open an interactive sequence diagram (with PlantUML export) to inspect turn timing and bottlenecks. → [AGENTS.md §11](AGENTS.md#11-cockpit-ui-grid-view-attention-inbox--visualizations-frontendsrcappjsx-frontendsrcindexcss)
-- **Managed Crew Launcher (`Start Crew`)** — Save each agent's runner command once inside the UI (or API), then start/stop your entire crew (including rotating supervisors) with one click or auto-start on boot, watching everything in the browser's `>_` live console. → [AGENTS.md §15](AGENTS.md#15-managed-crew-launcher-runner_configs)
+- **Managed Crew Launcher (`Start Crew`)** — Save each agent's runner command once inside the UI (or API), start/stop your entire crew (including rotating supervisors) with one click or auto-start on boot, choose `graceful` checkpoint stops or `detached` runner restarts, and watch everything in the browser's `>_` live console. → [AGENTS.md §15](AGENTS.md#15-managed-crew-launcher-runner_configs)
 - **DAG Task Dependencies (`blocked_by`)** — Declare upstream task dependencies so parallel workers only run unblocked work; the board surfaces newly unblocked tasks on approval (with optional auto-activation) and blocks cycles or out-of-order claims. → [AGENTS.md §14](AGENTS.md#14-dag-task-dependencies-blocked_by)
 - **Resource Leases & Port Pools** — Define shared exclusive locks (SDKs, devices, compilers) and unique port pools for parallel worktrees; tasks wait silently until resources are free, ports are injected automatically, crashed owners auto-release in seconds, and hung commands can be stopped with `--cmd-timeout`. → [AGENTS.md §13](AGENTS.md#13-generalized-resource-leases--port-pools-v050)
 - **Standard MCP Integration** — Connect any MCP-compatible supervisor or worker through a single shared server exposing all board, quota, review, worktree, and resource tools. → [AGENTS.md §12](AGENTS.md#12-mcp-server-backendmcp_serverpy)
@@ -209,18 +209,20 @@ copilot mcp add ai-crew-deck `
 | `POST` | `/api/agents/register` | Handshake: register agent + optional profile defaults + return live rules |
 | `PUT` | `/api/agents/{name}/profile` | Override agent `model`, `tier`, `capabilities`, `notes` from UI |
 | `GET` | `/api/agents/{name}/presence` | Lightweight refcounted SSE presence stream (~3s offline detection, releases crashed agent leases) |
-| `DELETE` | `/api/agents/{name}` | Remove a stale registered agent |
+| `POST` | `/api/agents/{name}/state` | Update live in-memory working/idle activity indicator |
+| `GET` | `/api/agents/{name}/delete-impact` | Inspect live blockers (running runner, leases, open tasks) before removing an agent |
+| `DELETE` | `/api/agents/{name}` | Guarded agent removal (`?force=false&remove_runner=true`, preserves task/message history) |
 | `POST` | `/api/agents/{name}/quota` | Report/update agent `quota_status` (`ok\|low\|exhausted`), `quota_pct`, `unavailable_until`, `quota_note` |
 | `POST` | `/api/agents/{name}/pause` | Gracefully pause or resume one agent (`{"paused": true\|false, "note": "..."}`) |
 | `POST` | `/api/agents/{name}/resume` | Clear exhausted quota/cooldown and wake waiting runners |
-| `GET` | `/api/metrics` | Per-agent performance metrics (done, 1st-pass %, avg rounds, avg duration) |
+| `GET` | `/api/metrics` | Per-agent metrics, KPI `summary` (`median_active_min`, proposals), `tag_matrix`, and `friction_tags` |
 | `GET` | `/api/rules` | Get current rules (`?role=supervisor\|worker`, optional `?agent=`) |
 | `PUT` | `/api/rules/{scope}` | Edit `shared`, `supervisor`, or `worker` rules, bump version, wake agents |
 | `GET` / `POST` | `/api/rules/proposals` | List or submit categorized contract rule proposals |
 | `POST` | `/api/rules/proposals/{id}/approve` | Approve (and optionally edit) proposal, append bullet, bump version & wake agents |
 | `POST` | `/api/rules/proposals/{id}/reject` | Reject a pending proposal |
 | `POST` | `/api/rules/reset` | Reset rules to defaults and bump version |
-| `GET` / `PUT` | `/api/settings` | Read/update `max_review_rounds` (1–50) and `board_paused` (bool) |
+| `GET` / `PUT` | `/api/settings` | Read/update `max_review_rounds`, `auto_activate_unblocked`, `cross_model_consult_enabled`, `max_consult_rounds`, `runner_shutdown_mode`, `runner_shutdown_timeout_sec`, and `board_paused` |
 | `PATCH` | `/api/milestones/{number}/worktree` | Configure milestone `worktree_mode` (`off\|per_task`), `repo_root`, `integration_branch`, `worktree_copy_files` |
 | `GET` | `/api/worktrees` | List managed sibling worktrees (`?milestone_number=`) with dirty/ahead/behind status |
 | `POST` | `/api/tasks/{id}/worktree` | Create or reuse an isolated per-task git worktree |
